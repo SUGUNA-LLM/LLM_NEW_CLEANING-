@@ -1,0 +1,565 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Processing Progress - Tax AI Pipeline</title>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <style>
+        :root {
+            --primary: #6366f1;
+            --primary-light: #818cf8;
+            --bg-gradient: linear-gradient(135deg, #0f172a 0%, #1e1b4b 100%);
+            --glass: rgba(255, 255, 255, 0.05);
+            --glass-border: rgba(255, 255, 255, 0.1);
+            --text-main: #f8fafc;
+            --text-dim: #94a3b8;
+            --success: #10b981;
+            --warning: #f59e0b;
+            --danger: #ef4444;
+        }
+
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            font-family: 'Inter', sans-serif;
+        }
+
+        body {
+            background: var(--bg-gradient);
+            background-attachment: fixed;
+            color: var(--text-main);
+            min-height: 100vh;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            padding: 2rem;
+            overflow-x: hidden;
+        }
+
+        .container {
+            width: 100%;
+            max-width: 1000px;
+            animation: fadeIn 0.8s ease-out;
+        }
+
+        @keyframes fadeIn {
+            from { opacity: 0; transform: translateY(20px); }
+            to { opacity: 1; transform: translateY(0); }
+        }
+
+        .glass-card {
+            background: var(--glass);
+            backdrop-filter: blur(12px);
+            -webkit-backdrop-filter: blur(12px);
+            border: 1px solid var(--glass-border);
+            border-radius: 24px;
+            padding: 2.5rem;
+            box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.5);
+            margin-bottom: 2rem;
+        }
+
+        .header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 2rem;
+        }
+
+        h1 {
+            font-size: 1.8rem;
+            font-weight: 700;
+            letter-spacing: -0.02em;
+            background: linear-gradient(to right, #818cf8, #c084fc);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+
+        .status-badge {
+            padding: 0.5rem 1rem;
+            border-radius: 99px;
+            font-size: 0.85rem;
+            font-weight: 600;
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+            display: flex;
+            align-items: center;
+            gap: 0.5rem;
+        }
+
+        .status-running { background: rgba(99, 102, 241, 0.2); color: #818cf8; border: 1px solid rgba(99, 102, 241, 0.3); }
+        .status-completed { background: rgba(16, 185, 129, 0.2); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.3); }
+        .status-idle { background: rgba(148, 163, 184, 0.1); color: #94a3b8; border: 1px solid rgba(148, 163, 184, 0.2); }
+
+        /* Stats Grid */
+        .stats-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+            gap: 1.5rem;
+            margin-bottom: 3rem;
+        }
+
+        .stat-card {
+            background: rgba(255, 255, 255, 0.03);
+            border: 1px solid var(--glass-border);
+            border-radius: 16px;
+            padding: 1.5rem;
+            text-align: center;
+            transition: transform 0.3s ease;
+        }
+
+        .stat-card:hover {
+            transform: translateY(-5px);
+            background: rgba(255, 255, 255, 0.05);
+        }
+
+        .stat-value {
+            font-size: 2rem;
+            font-weight: 700;
+            display: block;
+            margin-bottom: 0.25rem;
+        }
+
+        .stat-label {
+            color: var(--text-dim);
+            font-size: 0.8rem;
+            font-weight: 500;
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+        }
+
+        /* Progress Circle */
+        .progress-section {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            margin-bottom: 3rem;
+        }
+
+        .circular-progress {
+            position: relative;
+            width: 200px;
+            height: 200px;
+            border-radius: 50%;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            margin-bottom: 1.5rem;
+        }
+
+        .circular-progress svg {
+            width: 200px;
+            height: 200px;
+            transform: rotate(-90deg);
+        }
+
+        .circular-progress circle {
+            fill: none;
+            stroke-width: 12;
+            stroke-linecap: round;
+        }
+
+        .circle-bg {
+            stroke: rgba(255, 255, 255, 0.05);
+        }
+
+        .circle-progress {
+            stroke: var(--primary);
+            stroke-dasharray: 565;
+            stroke-dashoffset: 565;
+            transition: stroke-dashoffset 0.8s cubic-bezier(0.4, 0, 0.2, 1);
+        }
+
+        .percentage {
+            position: absolute;
+            font-size: 2.5rem;
+            font-weight: 800;
+        }
+
+        .current-stage {
+            font-size: 1.1rem;
+            color: var(--text-dim);
+            font-weight: 500;
+            text-align: center;
+            height: 1.5em;
+        }
+
+        /* Table */
+        .activity-section h2 {
+            font-size: 1.2rem;
+            margin-bottom: 1.5rem;
+            color: var(--text-main);
+        }
+
+        .table-container {
+            overflow-x: auto;
+            border-radius: 16px;
+            background: rgba(0, 0, 0, 0.2);
+        }
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            text-align: left;
+        }
+
+        th {
+            padding: 1.25rem 1.5rem;
+            font-size: 0.8rem;
+            text-transform: uppercase;
+            color: var(--text-dim);
+            font-weight: 600;
+            letter-spacing: 0.05em;
+            border-bottom: 1px solid var(--glass-border);
+        }
+
+        td {
+            padding: 1.25rem 1.5rem;
+            font-size: 0.95rem;
+            border-bottom: 1px solid rgba(255, 255, 255, 0.03);
+            vertical-align: middle;
+        }
+
+        .file-status-badge {
+            padding: 0.25rem 0.75rem;
+            border-radius: 6px;
+            font-size: 0.75rem;
+            font-weight: 600;
+        }
+
+        .badge-success { background: rgba(16, 185, 129, 0.1); color: #34d399; }
+        .badge-review { background: rgba(245, 158, 11, 0.1); color: #fbbf24; }
+        .badge-failed { background: rgba(239, 68, 68, 0.1); color: #f87171; }
+        .badge-running { background: rgba(99, 102, 241, 0.1); color: #818cf8; }
+
+        /* Completion Screen */
+        .completion-overlay {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background: rgba(15, 23, 42, 0.9);
+            backdrop-filter: blur(10px);
+            display: none;
+            justify-content: center;
+            align-items: center;
+            z-index: 100;
+            animation: fadeIn 0.5s ease;
+        }
+
+        .completion-card {
+            background: var(--glass);
+            border: 1px solid var(--glass-border);
+            border-radius: 32px;
+            padding: 4rem;
+            text-align: center;
+            max-width: 500px;
+        }
+
+        .success-icon {
+            width: 80px;
+            height: 80px;
+            background: var(--success);
+            border-radius: 50%;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            margin: 0 auto 2rem;
+            color: white;
+            font-size: 2.5rem;
+            box-shadow: 0 0 30px rgba(16, 185, 129, 0.4);
+        }
+
+        .btn-group {
+            display: flex;
+            gap: 1rem;
+            justify-content: center;
+            margin-top: 2.5rem;
+        }
+
+        .btn {
+            padding: 1rem 2rem;
+            border-radius: 12px;
+            font-weight: 600;
+            cursor: pointer;
+            transition: all 0.3s ease;
+            text-decoration: none;
+            display: inline-block;
+        }
+
+        .btn-primary {
+            background: linear-gradient(to right, var(--primary), #818cf8);
+            color: white;
+            border: none;
+            box-shadow: 0 10px 20px -5px rgba(99, 102, 241, 0.4);
+        }
+
+        .btn-primary:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 15px 25px -5px rgba(99, 102, 241, 0.5);
+        }
+
+        .btn-outline {
+            background: transparent;
+            color: var(--text-main);
+            border: 1px solid var(--glass-border);
+        }
+
+        .btn-outline:hover {
+            background: rgba(255, 255, 255, 0.05);
+            border-color: rgba(255, 255, 255, 0.2);
+        }
+
+        /* Pulse Animation */
+        .pulse {
+            animation: pulse 2s infinite;
+        }
+
+        @keyframes pulse {
+            0% { transform: scale(0.95); box-shadow: 0 0 0 0 rgba(99, 102, 241, 0.4); }
+            70% { transform: scale(1); box-shadow: 0 0 0 15px rgba(99, 102, 241, 0); }
+            100% { transform: scale(0.95); box-shadow: 0 0 0 0 rgba(99, 102, 241, 0); }
+        }
+    </style>
+</head>
+<body>
+
+    <script>
+        // API prefix provided by server-rendered template context
+        const PREFIX = "{{ api_prefix | default('') }}";
+        if (!window.API_PREFIX) window.API_PREFIX = PREFIX;
+    </script>
+
+    <div class="container">
+        <div class="glass-card">
+            <div class="header">
+                <h1>Tax AI Processing Pipeline</h1>
+                <div id="main-status" class="status-badge status-idle">
+                    <span class="status-dot"></span>
+                    <span id="status-text">Idle</span>
+                </div>
+            </div>
+
+            <!-- Stats Grid -->
+            <div class="stats-grid">
+                <div class="stat-card">
+                    <span id="stat-total" class="stat-value">0</span>
+                    <span class="stat-label">Total files</span>
+                </div>
+                <div class="stat-card">
+                    <span id="stat-processed" class="stat-value" style="color: var(--success);">0</span>
+                    <span class="stat-label">Processed</span>
+                </div>
+                <div class="stat-card">
+                    <span id="stat-review" class="stat-value" style="color: var(--warning);">0</span>
+                    <span class="stat-label">Review</span>
+                </div>
+                <div class="stat-card">
+                    <span id="stat-duplicates" class="stat-value" style="color: #c084fc;">0</span>
+                    <span class="stat-label">Duplicates</span>
+                </div>
+                <div class="stat-card">
+                    <span id="stat-failed" class="stat-value" style="color: var(--danger);">0</span>
+                    <span class="stat-label">Failed</span>
+                </div>
+            </div>
+
+            <!-- Progress Section -->
+            <div class="progress-section">
+                <div class="circular-progress">
+                    <svg>
+                        <circle class="circle-bg" cx="100" cy="100" r="90"></circle>
+                        <circle id="progress-bar" class="circle-progress" cx="100" cy="100" r="90"></circle>
+                    </svg>
+                    <div class="percentage"><span id="pct-value">0</span>%</div>
+                </div>
+                <div id="current-stage" class="current-stage">Waiting to start...</div>
+            </div>
+
+            <!-- Activity Table -->
+            <div class="activity-section">
+                <h2>Live File Activity</h2>
+                <div class="table-container">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Filename</th>
+                                <th>Stage</th>
+                                <th>Status</th>
+                                <th style="width: 200px;">Progress</th>
+                            </tr>
+                        </thead>
+                        <tbody id="file-activity">
+                            <tr>
+                                <td colspan="4" style="text-align: center; color: var(--text-dim);">No active files being processed</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Completion Screen -->
+    <div id="completion-overlay" class="completion-overlay">
+        <div class="completion-card">
+            <div class="success-icon">✓</div>
+            <h2 style="font-size: 2rem; margin-bottom: 1rem;">Batch Completed!</h2>
+            <p style="color: var(--text-dim); margin-bottom: 2rem;">Your documents have been processed and stored successfully.</p>
+            
+            <div id="final-summary" style="background: rgba(255,255,255,0.05); border-radius: 16px; padding: 1.5rem; margin-bottom: 2rem; text-align: left;">
+                <!-- Summary content here -->
+            </div>
+
+            <div class="btn-group">
+                <a href="{{ api_prefix }}/process/" class="btn btn-primary">Upload More Files</a>
+                <a href="/" class="btn btn-outline">Back to Home</a>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        let intervalId = null;
+        const progressBar = document.getElementById('progress-bar');
+        const pctValue = document.getElementById('pct-value');
+        const circuitCircumference = 2 * Math.PI * 90;
+
+        function updateCircularProgress(percent) {
+            const offset = circuitCircumference - (percent / 100) * circuitCircumference;
+            progressBar.style.strokeDashoffset = offset;
+            
+            // Animate number
+            animateValue(pctValue, parseInt(pctValue.innerText), percent, 800);
+        }
+
+        function animateValue(obj, start, end, duration) {
+            if (start === end) return;
+            let startTimestamp = null;
+            const step = (timestamp) => {
+                if (!startTimestamp) startTimestamp = timestamp;
+                const progress = Math.min((timestamp - startTimestamp) / duration, 1);
+                obj.innerText = Math.floor(progress * (end - start) + start);
+                if (progress < 1) {
+                    window.requestAnimationFrame(step);
+                }
+            };
+            window.requestAnimationFrame(step);
+        }
+
+        async function fetchStatus() {
+            try {
+                const response = await fetch(PREFIX + '/status');
+                const data = await response.json();
+
+                updateUI(data);
+
+                if (data.current_state === 'completed' || data.current_state === 'error') {
+                    if (data.current_state === 'completed') {
+                        showCompletionScreen(data);
+                    }
+                    clearInterval(intervalId);
+                }
+            } catch (error) {
+                console.error('Error fetching status:', error);
+            }
+        }
+
+        function updateUI(data) {
+            // Main Status Badge
+            const statusBadge = document.getElementById('main-status');
+            const statusText = document.getElementById('status-text');
+            
+            statusBadge.className = `status-badge status-${data.current_state}`;
+            statusText.innerText = data.current_state.charAt(0).toUpperCase() + data.current_state.slice(1);
+            
+            if (data.current_state === 'running') {
+                statusBadge.classList.add('pulse');
+            } else {
+                statusBadge.classList.remove('pulse');
+            }
+
+            // Stats
+            document.getElementById('stat-total').innerText = data.stats.total;
+            document.getElementById('stat-processed').innerText = data.stats.processed;
+            document.getElementById('stat-review').innerText = data.stats.review;
+            document.getElementById('stat-duplicates').innerText = data.stats.duplicates;
+            document.getElementById('stat-failed').innerText = data.stats.failed;
+
+            // Current Stage
+            document.getElementById('current-stage').innerText = data.current_stage || (data.is_processing ? "Initializing..." : "Waiting to start...");
+
+            // Calculation overall progress
+            const completed = data.stats.processed + data.stats.review + data.stats.duplicates + data.stats.failed;
+            const total = data.stats.total || 1;
+            const percent = Math.floor((completed / total) * 100);
+            updateCircularProgress(percent);
+
+            // Update Activity Table (using stage as a proxy for specific file)
+            const activityTable = document.getElementById('file-activity');
+            if (data.current_stage && data.current_state === 'running') {
+                // Extract filename if present in stage string
+                const fileMatch = data.current_stage.match(/(?:Processing|Downloading|Extracting|Cleaning|Redacting|Hashing|Checking|Building|Appending|Moving) (.*?)$/);
+                const filename = fileMatch ? fileMatch[1].trim() : "System Task";
+                
+                // For demonstration, we'll just show the current stage in a single row
+                // In a real app, this would be a list of recent files
+                activityTable.innerHTML = `
+                    <tr>
+                        <td style="font-weight: 500;">${filename}</td>
+                        <td style="color: var(--text-dim);">${data.current_stage}</td>
+                        <td><span class="file-status-badge badge-running">Processing</span></td>
+                        <td>
+                            <div style="width: 100%; height: 6px; background: rgba(255,255,255,0.05); border-radius: 3px; overflow: hidden;">
+                                <div style="width: 75%; height: 100%; background: var(--primary); border-radius: 3px;" class="pulse"></div>
+                            </div>
+                        </td>
+                    </tr>
+                `;
+            } else if (data.current_state === 'completed') {
+                activityTable.innerHTML = `
+                    <tr>
+                        <td colspan="4" style="text-align: center; color: var(--success); font-weight: 500;">All files processed successfully</td>
+                    </tr>
+                `;
+            }
+        }
+
+        function showCompletionScreen(data) {
+            const overlay = document.getElementById('completion-overlay');
+            const summary = document.getElementById('final-summary');
+            
+            summary.innerHTML = `
+                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 1rem;">
+                    <div><span style="color: var(--text-dim);">Processed:</span> <strong style="color: var(--success);">${data.stats.processed}</strong></div>
+                    <div><span style="color: var(--text-dim);">Review Required:</span> <strong style="color: var(--warning);">${data.stats.review}</strong></div>
+                    <div><span style="color: var(--text-dim);">Duplicates:</span> <strong>${data.stats.duplicates}</strong></div>
+                    <div><span style="color: var(--text-dim);">Failed:</span> <strong style="color: var(--danger);">${data.stats.failed}</strong></div>
+                </div>
+                <div style="margin-top: 1rem; border-top: 1px solid rgba(255,255,255,0.05); padding-top: 1rem;">
+                    <span style="color: var(--text-dim);">Total Time:</span> <strong>${calculateDuration(data.last_run)}</strong>
+                </div>
+            `;
+            
+            overlay.style.display = 'flex';
+        }
+
+        function calculateDuration(startTimeStr) {
+            if (!startTimeStr) return "N/A";
+            const start = new Date(startTimeStr);
+            const end = new Date();
+            const diffMs = end - start;
+            const diffSec = Math.floor(diffMs / 1000);
+            if (diffSec < 60) return `${diffSec}s`;
+            return `${Math.floor(diffSec / 60)}m ${diffSec % 60}s`;
+        }
+
+        // Start polling
+        window.onload = () => {
+            fetchStatus();
+            intervalId = setInterval(fetchStatus, 2000);
+        };
+    </script>
+</body>
+</html>
