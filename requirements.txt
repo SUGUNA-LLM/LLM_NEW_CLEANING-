@@ -1,12 +1,3 @@
-py -3.11 -m venv venv
-
-venv\Scripts\activate
-
-pip install fastapi uvicorn boto3 openai pdfplumber PyPDF2 pytesseract spacy python-dotenv pandas python-docx
-
-python -m spacy download en_core_web_sm
-
-
 fastapi==0.109.2
 uvicorn==0.27.1
 boto3==1.34.44
@@ -22,3 +13,21 @@ jinja2==3.1.3
 python-multipart==0.0.9
 tqdm==4.66.1
 pydantic-settings==2.1.0
+
+pytest==7.4.0
+pytest-asyncio==0.21.1
+pytest-timeout==2.1.0
+pytest-cov==4.1.0
+moto==4.2.0
+httpx==0.24.0
+psutil==5.9.5
+jsonschema==4.19.0
+filelock==3.12.4
+requests==2.31.0
+
+
+
+
+
+
+

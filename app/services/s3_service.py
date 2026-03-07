@@ -1,5 +1,7 @@
 import boto3
 from botocore.exceptions import ClientError
+import time
+from typing import Optional
 from app.config import settings
 
 
@@ -12,46 +14,60 @@ class S3Service:
             region_name=settings.AWS_REGION,
         )
         self.bucket = settings.S3_BUCKET_NAME
+        self._max_retries = 3
+        self._base_backoff = 1
 
     def list_files(self, prefix: str):
         """List all files under a given prefix"""
-        try:
-            response = self.s3.list_objects_v2(Bucket=self.bucket, Prefix=prefix)
-            if "Contents" in response:
-                return [obj["Key"] for obj in response["Contents"]]
-            return []
-        except ClientError as e:
-            print(f"Error listing files: {e}")
-            return []
+        for attempt in range(1, self._max_retries + 1):
+            try:
+                response = self.s3.list_objects_v2(Bucket=self.bucket, Prefix=prefix)
+                if "Contents" in response:
+                    return [obj["Key"] for obj in response["Contents"]]
+                return []
+            except ClientError as e:
+                if attempt == self._max_retries:
+                    return []
+                time.sleep(self._base_backoff * (2 ** (attempt - 1)))
 
     def download_file(self, key: str, local_path: str):
         """Download file from S3"""
-        try:
-            self.s3.download_file(self.bucket, key, local_path)
-            return True
-        except ClientError as e:
-            print(f"Error downloading file: {e}")
-            return False
+        for attempt in range(1, self._max_retries + 1):
+            try:
+                # ensure local directory exists
+                import os
+
+                os.makedirs(os.path.dirname(local_path) or ".", exist_ok=True)
+                self.s3.download_file(self.bucket, key, local_path)
+                return True
+            except ClientError as e:
+                if attempt == self._max_retries:
+                    return False
+                time.sleep(self._base_backoff * (2 ** (attempt - 1)))
 
     def upload_file(self, local_path: str, key: str):
         """Upload file to S3"""
-        try:
-            self.s3.upload_file(local_path, self.bucket, key)
-            return True
-        except ClientError as e:
-            print(f"Error uploading file: {e}")
-            return False
+        for attempt in range(1, self._max_retries + 1):
+            try:
+                self.s3.upload_file(local_path, self.bucket, key)
+                return True
+            except ClientError as e:
+                if attempt == self._max_retries:
+                    return False
+                time.sleep(self._base_backoff * (2 ** (attempt - 1)))
 
     def move_file(self, source_key: str, destination_key: str):
         """Move file inside S3"""
-        try:
-            self.s3.copy_object(
-                Bucket=self.bucket,
-                CopySource={"Bucket": self.bucket, "Key": source_key},
-                Key=destination_key,
-            )
-            self.s3.delete_object(Bucket=self.bucket, Key=source_key)
-            return True
-        except ClientError as e:
-            print(f"Error moving file: {e}")
-            return False
+        for attempt in range(1, self._max_retries + 1):
+            try:
+                self.s3.copy_object(
+                    Bucket=self.bucket,
+                    CopySource={"Bucket": self.bucket, "Key": source_key},
+                    Key=destination_key,
+                )
+                self.s3.delete_object(Bucket=self.bucket, Key=source_key)
+                return True
+            except ClientError as e:
+                if attempt == self._max_retries:
+                    return False
+                time.sleep(self._base_backoff * (2 ** (attempt - 1)))

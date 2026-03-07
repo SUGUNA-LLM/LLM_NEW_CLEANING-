@@ -16,6 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from app.routers import health as health_router
 from app.routers import processing as processing_router
 from app.routers import status as status_router
+from app.routers import metrics as metrics_router
 from app.config import settings
 
 app = FastAPI(
@@ -33,6 +34,16 @@ app.mount("/static", StaticFiles(directory="app/static"), name="static")
 app.include_router(health_router.router, prefix=settings.API_PREFIX)
 app.include_router(processing_router.router, prefix=settings.API_PREFIX)
 app.include_router(status_router.router, prefix=settings.API_PREFIX)
+app.include_router(metrics_router.router, prefix=settings.API_PREFIX)
+
+# Backwards-compatible mounts (register same routers at root paths so older
+# clients and tests using "/process", "/status", "/health", and
+# "/metrics" continue to work). This keeps OpenAPI stable for the new
+# prefix while preserving legacy endpoints.
+app.include_router(health_router.router)
+app.include_router(processing_router.router)
+app.include_router(status_router.router)
+app.include_router(metrics_router.router)
 
 # provide root UI endpoint separately so it lives at /
 from fastapi.templating import Jinja2Templates

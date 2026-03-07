@@ -27,11 +27,22 @@ Manual data entry for tax forms is slow and prone to mistakes. This project uses
 
 ### Step 1: Install Dependencies
 ```bash
-cd d:\1-c\tax-ai-pipeline
+py -3.11 -m venv venv
+venv\Scripts\activate
 pip install python-multipart
-pip install -r requirements.txt
+pip install -r requirements.txt 
+pip install -r requirements-test.txt
 python -m spacy download en_core_web_sm
 ```
+or
+
+py -3.11 -m venv venv
+
+venv\Scripts\activate
+
+pip install fastapi uvicorn boto3 openai pdfplumber PyPDF2 pytesseract spacy python-dotenv pandas python-docx
+
+python -m spacy download en_core_web_sm
 
 ### Step 2: Start Server
 ```bash

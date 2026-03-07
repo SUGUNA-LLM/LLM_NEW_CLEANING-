@@ -1,5 +1,6 @@
 import os
-from fastapi import APIRouter, Depends, BackgroundTasks, Request, File, UploadFile, Form
+from fastapi import APIRouter, Depends, BackgroundTasks, Request, File, UploadFile, Form, HTTPException
+from fastapi.responses import JSONResponse
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from typing import List
@@ -7,6 +8,7 @@ from pydantic import BaseModel
 from app.services.processing_service import ProcessingService
 from app.dependencies import get_processing_service
 from app.config import settings
+from app.services.lock_service import LockService
 
 router = APIRouter(prefix="/process", tags=["processing"])
 
@@ -27,7 +29,12 @@ def start_processing(
 
     Returns immediately; processing happens asynchronously.
     """
-    background_tasks.add_task(processor.run_full_pipeline)
+    # Acquire lock to prevent concurrent runs
+    lock = LockService(lock_path="processing.lock")
+    if not lock.acquire_non_blocking():
+        return JSONResponse(status_code=409, content={"status": "error", "message": "Processing already running"})
+
+    background_tasks.add_task(processor._run_pipeline_with_lock_release, lock)
     return {"status": "started", "message": "Processing job initiated."}
 
 
@@ -49,6 +56,22 @@ def process_books_only(
     """Manually trigger book pipeline only."""
     background_tasks.add_task(processor.process_books)
     return {"status": "started", "message": "Book processing initiated."}
+
+
+@router.get("/status", summary="Get real-time processing status")
+def get_processing_status(
+    processor: ProcessingService = Depends(get_processing_service),
+):
+    """Return current processing state and statistics.
+
+    Includes:
+    - is_processing: whether a job is currently running
+    - current_state: idle | running | completed | error
+    - last_run: ISO timestamp of last job start
+    - stats: processed, review, duplicates, failed, total counts
+    - error: error message if last run failed
+    """
+    return processor.get_status()
 
 
 # ----------------------------------------------
@@ -83,6 +106,7 @@ async def upload_file(
     processor: ProcessingService = Depends(get_processing_service),
 ):
     """Accept multiple file uploads, store to S3, and kick off the appropriate pipeline."""
+    os.makedirs("temp", exist_ok=True)
     for file in files:
         # save locally
         local_path = f"temp/{file.filename}"

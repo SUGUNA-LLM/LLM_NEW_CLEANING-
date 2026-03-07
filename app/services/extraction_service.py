@@ -2,6 +2,7 @@ import os
 import pdfplumber
 import PyPDF2
 import pytesseract
+import time
 from PIL import Image
 from pdf2image import convert_from_path
 import unicodedata
@@ -39,36 +40,64 @@ class ExtractionService:
 
         text = ""
         page_count = 0
-
-        # 1️⃣ Try pdfplumber
+        # 1️⃣ Try pdfplumber page-by-page (memory-friendly)
         try:
             with pdfplumber.open(file_path) as pdf:
                 page_count = len(pdf.pages)
-                for page in pdf.pages:
-                    text += page.extract_text() or ""
-        except:
-            pass
-
-        # 2️⃣ Try PyPDF2 if text small
-        if len(text.strip()) < 50:
+                for pno, page in enumerate(pdf.pages, start=1):
+                    try:
+                        page_text = page.extract_text() or ""
+                        text += page_text
+                        # If page extraction produced little text, attempt lightweight OCR for that page
+                        if len(page_text.strip()) < 20:
+                            # OCR fallback for single page to avoid converting whole PDF
+                            for attempt in range(1, 4):
+                                try:
+                                    images = convert_from_path(file_path, first_page=pno, last_page=pno)
+                                    if images:
+                                        text += pytesseract.image_to_string(images[0])
+                                    break
+                                except Exception:
+                                    if attempt == 3:
+                                        break
+                                    time.sleep(0.5 * (2 ** (attempt - 1)))
+                    except Exception:
+                        # continue with other pages even if one page fails
+                        continue
+        except Exception:
+            # fallback to PyPDF2 if pdfplumber fails
             try:
                 reader = PyPDF2.PdfReader(file_path)
                 page_count = len(reader.pages)
                 for page in reader.pages:
                     text += page.extract_text() or ""
-            except:
+            except Exception:
                 pass
 
-        # 3️⃣ OCR fallback if still small
+        # If still minimal text, try OCR across pages in a streaming manner (per-page)
         if len(text.strip()) < 50:
             try:
-                images = convert_from_path(file_path)
-                page_count = len(images)
+                # convert per page to reduce memory usage
+                try:
+                    # first get page count using pdfplumber if possible
+                    with pdfplumber.open(file_path) as pdf:
+                        page_count = len(pdf.pages)
+                except Exception:
+                    page_count = page_count or 0
 
-                for img in images:
-                    text += pytesseract.image_to_string(img)
-            except Exception as e:
-                print("OCR failed:", e)
+                for pno in range(1, max(1, page_count) + 1):
+                    for attempt in range(1, 4):
+                        try:
+                            images = convert_from_path(file_path, first_page=pno, last_page=pno)
+                            if images:
+                                text += pytesseract.image_to_string(images[0])
+                            break
+                        except Exception:
+                            if attempt == 3:
+                                break
+                            time.sleep(0.5 * (2 ** (attempt - 1)))
+            except Exception:
+                pass
 
         return text, page_count
 
