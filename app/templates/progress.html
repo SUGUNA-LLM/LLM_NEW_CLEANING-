@@ -72,6 +72,7 @@
             font-weight: 700;
             letter-spacing: -0.02em;
             background: linear-gradient(to right, #818cf8, #c084fc);
+            background-clip: text;
             -webkit-background-clip: text;
             -webkit-text-fill-color: transparent;
         }
@@ -493,8 +494,23 @@
             // Calculation overall progress
             const completed = data.stats.processed + data.stats.review + data.stats.duplicates + data.stats.failed;
             const total = data.stats.total || 1;
-            const percent = Math.floor((completed / total) * 100);
+            let percent = Math.floor((completed / total) * 100);
+            // CRITICAL: Clamp to 100% to prevent visual overflow
+            percent = Math.min(percent, 100);
             updateCircularProgress(percent);
+            
+            // Add file count display
+            const fileCountEl = document.createElement('div');
+            fileCountEl.id = 'file-count-display';
+            fileCountEl.style.cssText = 'color: var(--text-dim); font-size: 0.9rem; margin-top: 0.5rem;';
+            fileCountEl.innerText = `Processing ${completed} / ${total} files`;
+            const currentStageEl = document.getElementById('current-stage');
+            const existingCount = document.getElementById('file-count-display');
+            if (existingCount) {
+                existingCount.innerText = `Processing ${completed} / ${total} files`;
+            } else {
+                currentStageEl.parentNode.insertBefore(fileCountEl, currentStageEl.nextSibling);
+            }
 
             // Update Activity Table (using stage as a proxy for specific file)
             const activityTable = document.getElementById('file-activity');
@@ -527,6 +543,10 @@
         }
 
         function showCompletionScreen(data) {
+            // Hide the progress section
+            document.querySelector('.progress-section').style.opacity = '0.3';
+            document.querySelector('.activity-section').style.opacity = '0.3';
+            
             const overlay = document.getElementById('completion-overlay');
             const summary = document.getElementById('final-summary');
             
@@ -538,6 +558,7 @@
                     <div><span style="color: var(--text-dim);">Failed:</span> <strong style="color: var(--danger);">${data.stats.failed}</strong></div>
                 </div>
                 <div style="margin-top: 1rem; border-top: 1px solid rgba(255,255,255,0.05); padding-top: 1rem;">
+                    <span style="color: var(--text-dim);">Total Files:</span> <strong>${data.stats.total}</strong><br>
                     <span style="color: var(--text-dim);">Total Time:</span> <strong>${calculateDuration(data.last_run)}</strong>
                 </div>
             `;

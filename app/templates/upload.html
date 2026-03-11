@@ -159,6 +159,25 @@
         .back-link:hover {
             color: var(--text-main);
         }
+
+        /* Ensure file list is scrollable with visible scrollbar */
+        #file-name::-webkit-scrollbar {
+            width: 6px;
+        }
+        
+        #file-name::-webkit-scrollbar-track {
+            background: rgba(255, 255, 255, 0.05);
+            border-radius: 3px;
+        }
+        
+        #file-name::-webkit-scrollbar-thumb {
+            background: rgba(99, 102, 241, 0.5);
+            border-radius: 3px;
+        }
+        
+        #file-name::-webkit-scrollbar-thumb:hover {
+            background: rgba(99, 102, 241, 0.7);
+        }
     </style>
 </head>
 
@@ -170,7 +189,7 @@
     <div class="container">
         <div class="glass-card">
             <h1>Upload {{ type | capitalize }}</h1>
-            <p class="subtitle">Select a file to begin the automated processing pipeline.</p>
+            <p class="subtitle">Select one or more files to begin processing. You can add more files before submitting.</p>
 
             <form action="{{ api_prefix }}/process/upload" method="post" enctype="multipart/form-data">
                 <input type="hidden" name="doc_type" value="{{ type }}">
@@ -180,13 +199,16 @@
                     <p id="file-label">Drag and drop files here or click to browse</p>
                     <p style="font-size: 0.75rem; color: var(--text-dim); margin-top: 0.5rem;">Supported: PDF, DOCX,
                         TXT, JSON</p>
-                    <input type="file" name="files" id="file-input" multiple required onchange="handleFileSelect(this)">
+                    <input type="file" name="files" id="file-input" multiple onchange="handleFileSelect(this)">
                     <div id="file-name" class="file-info"
-                        style="max-height: 150px; overflow-y: auto; text-align: left; padding: 0 1rem;"></div>
+                        style="max-height: 250px; overflow-y: auto; text-align: left; padding: 0.5rem 1rem; border: 1px solid rgba(255,255,255,0.05); border-radius: 8px; margin-top: 1rem; scroll-behavior: smooth;"></div>
                 </div>
 
                 <button type="submit" class="btn btn-primary" id="submit-btn">
                     Start Processing Pipeline
+                </button>
+                <button type="button" id="clear-btn" onclick="clearAllFiles()" class="btn btn-outline" style="display:none; margin-top:0.5rem; background: rgba(239, 68, 68, 0.1);">
+                    Clear All Files
                 </button>
             </form>
 
@@ -195,21 +217,44 @@
     </div>
 
     <script>
+        let selectedFiles = [];
+        
+        // Reset file list when page loads (for returning from progress page)
+        window.addEventListener('pageshow', () => {
+            selectedFiles = [];
+            renderFileList();
+            updateSubmitButton();
+        });
+        
         function handleFileSelect(input) {
-            const files = input.files;
+            const newFiles = Array.from(input.files);
+            // Add new files to selectedFiles array (don't replace)
+            newFiles.forEach(file => {
+                if (!selectedFiles.some(f => f.name === file.name && f.size === file.size)) {
+                    selectedFiles.push(file);
+                }
+            });
+            input.value = ''; // Reset input to allow selecting same file again
+            renderFileList();
+            updateSubmitButton();
+        }
+
+        function renderFileList() {
             const fileNameDisplay = document.getElementById('file-name');
             const fileLabel = document.getElementById('file-label');
 
-            if (files.length > 0) {
-                fileLabel.innerText = `${files.length} files selected`;
+            if (selectedFiles.length > 0) {
+                fileLabel.innerText = `${selectedFiles.length} files selected`;
 
-                let listHtml = '<ul style="list-style: none; padding: 0;">';
-                for (let i = 0; i < Math.min(files.length, 10); i++) {
-                    listHtml += `<li style="margin-bottom: 5px; font-size: 0.85rem;">• ${files[i].name}</li>`;
-                }
-                if (files.length > 10) {
-                    listHtml += `<li style="margin-bottom: 5px; font-size: 0.85rem; color: var(--text-dim);">...and ${files.length - 10} more</li>`;
-                }
+                let listHtml = '<ul style="list-style: none; padding: 0; margin: 0;">';
+                selectedFiles.forEach((file, index) => {
+                    listHtml += `
+                        <li style="margin-bottom: 8px; font-size: 0.85rem; display: flex; justify-content: space-between; align-items: center;">
+                            <span style="flex: 1; word-break: break-word;">• ${file.name}</span>
+                            <button type="button" onclick="removeFile(${index})" style="background: none; border: none; color: #ef4444; cursor: pointer; font-weight: bold; padding: 0 5px;" title="Remove file">×</button>
+                        </li>
+                    `;
+                });
                 listHtml += '</ul>';
                 fileNameDisplay.innerHTML = listHtml;
             } else {
@@ -217,6 +262,62 @@
                 fileLabel.innerText = "Drag and drop files here or click to browse";
             }
         }
+
+        function removeFile(index) {
+            selectedFiles.splice(index, 1);
+            renderFileList();
+            updateSubmitButton();
+        }
+
+        function clearAllFiles() {
+            selectedFiles = [];
+            renderFileList();
+            updateSubmitButton();
+        }
+
+        function updateSubmitButton() {
+            document.getElementById('submit-btn').disabled = selectedFiles.length === 0;
+            document.getElementById('clear-btn').style.display = selectedFiles.length > 0 ? 'flex' : 'none';
+        }
+
+        // Handle form submission with AJAX instead of traditional POST
+        document.querySelector('form').addEventListener('submit', async (e) => {
+            e.preventDefault();
+            
+            if (selectedFiles.length === 0) return;
+            
+            const btn = document.getElementById('submit-btn');
+            btn.disabled = true;
+            btn.innerText = 'Uploading...';
+            
+            try {
+                const docType = document.querySelector('input[name="doc_type"]').value;
+                const formData = new FormData();
+                selectedFiles.forEach(file => {
+                    formData.append('files', file);
+                });
+                formData.append('doc_type', docType);
+                
+                const response = await fetch(window.API_PREFIX + '/process/upload', {
+                    method: 'POST',
+                    body: formData
+                });
+                
+                if (response.ok) {
+                    // Redirect to progress page
+                    window.location.href = window.API_PREFIX + '/process/progress';
+                } else {
+                    alert('Upload failed. Please try again.');
+                    btn.disabled = false;
+                    btn.innerText = 'Start Processing Pipeline';
+                }
+            } catch (error) {
+                console.error('Upload error:', error);
+                alert('Upload error: ' + error.message);
+                btn.disabled = false;
+                btn.innerText = 'Start Processing Pipeline';
+            }
+        });
     </script>
 
 </body>
