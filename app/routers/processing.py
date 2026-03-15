@@ -106,6 +106,14 @@ async def upload_file(
     processor: ProcessingService = Depends(get_processing_service),
 ):
     """Accept multiple file uploads, store to S3, and kick off the appropriate pipeline."""
+    # Acquire lock to prevent concurrent runs and state interference
+    lock = LockService(lock_path="processing.lock")
+    if not lock.acquire_non_blocking():
+        return JSONResponse(status_code=409, content={"status": "error", "message": "Processing already running. Please wait for current job to finish."})
+
+    import time
+    session_id = f"sess_{int(time.time())}"
+    
     os.makedirs("temp", exist_ok=True)
     for file in files:
         # save locally
@@ -113,12 +121,13 @@ async def upload_file(
         with open(local_path, "wb") as f:
             f.write(await file.read())
 
+        # Unique path: raw/{type}/{session_id}/{filename}
         if doc_type == "documents":
-            key = f"raw/documents/{file.filename}"
+            key = f"raw/documents/{session_id}/{file.filename}"
         elif doc_type == "books":
-            key = f"raw/books/{file.filename}"
+            key = f"raw/books/{session_id}/{file.filename}"
         else:
-            key = f"raw/unprocessed/{file.filename}"
+            key = f"raw/unprocessed/{session_id}/{file.filename}"
             
         processor.s3.upload_file(local_path, key)
         # Cleanup local file after S3 upload
@@ -127,14 +136,13 @@ async def upload_file(
         except:
             pass
 
-    # Trigger processing once after all files are uploaded
+    # Trigger processing once after all files are uploaded with session awareness
     if doc_type == "documents":
-        background_tasks.add_task(processor.process_documents)
+        background_tasks.add_task(processor._run_doc_pipeline_with_lock, session_id, lock)
     elif doc_type == "books":
-        background_tasks.add_task(processor.process_books)
+        background_tasks.add_task(processor._run_book_pipeline_with_lock, session_id, lock)
     else:
-        background_tasks.add_task(processor.run_full_pipeline)
+        background_tasks.add_task(processor._run_full_pipeline_with_lock, session_id, lock)
 
     # redirect to progress page
-    # Use configured API prefix so redirects remain correct when the router is mounted
     return RedirectResponse(url=f"{settings.API_PREFIX}/process/progress", status_code=303)

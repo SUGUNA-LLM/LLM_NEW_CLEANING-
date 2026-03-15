@@ -160,22 +160,92 @@
             color: var(--text-main);
         }
 
+        /* File Table Styles */
+        .file-table-container {
+            margin-top: 1.5rem;
+            max-height: 250px;
+            overflow-y: auto;
+            border: 1px solid var(--glass-border);
+            border-radius: 12px;
+            background: rgba(0, 0, 0, 0.2);
+            display: none;
+        }
+
+        .file-table {
+            width: 100%;
+            border-collapse: collapse;
+            text-align: left;
+        }
+
+        .file-table th {
+            padding: 1rem;
+            font-size: 0.8rem;
+            text-transform: uppercase;
+            color: var(--text-dim);
+            font-weight: 600;
+            letter-spacing: 0.05em;
+            border-bottom: 1px solid var(--glass-border);
+            position: sticky;
+            top: 0;
+            background: #151b3b; /* Dark background for sticky header */
+            z-index: 10;
+        }
+
+        .file-table td {
+            padding: 1rem;
+            font-size: 0.9rem;
+            border-bottom: 1px solid rgba(255, 255, 255, 0.03);
+            vertical-align: middle;
+        }
+
+        .file-table tr:last-child td {
+            border-bottom: none;
+        }
+
+        .action-btn {
+            background: rgba(239, 68, 68, 0.1);
+            color: #ef4444;
+            border: 1px solid rgba(239, 68, 68, 0.2);
+            border-radius: 6px;
+            width: 28px;
+            height: 28px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            cursor: pointer;
+            transition: all 0.2s;
+            font-weight: bold;
+        }
+
+        .action-btn:hover {
+            background: rgba(239, 68, 68, 0.2);
+        }
+
+        .status-badge {
+            padding: 0.25rem 0.5rem;
+            border-radius: 4px;
+            font-size: 0.75rem;
+            font-weight: 600;
+            background: rgba(148, 163, 184, 0.1);
+            color: #94a3b8;
+        }
+
         /* Ensure file list is scrollable with visible scrollbar */
-        #file-name::-webkit-scrollbar {
+        .file-table-container::-webkit-scrollbar {
             width: 6px;
         }
         
-        #file-name::-webkit-scrollbar-track {
+        .file-table-container::-webkit-scrollbar-track {
             background: rgba(255, 255, 255, 0.05);
             border-radius: 3px;
         }
         
-        #file-name::-webkit-scrollbar-thumb {
+        .file-table-container::-webkit-scrollbar-thumb {
             background: rgba(99, 102, 241, 0.5);
             border-radius: 3px;
         }
         
-        #file-name::-webkit-scrollbar-thumb:hover {
+        .file-table-container::-webkit-scrollbar-thumb:hover {
             background: rgba(99, 102, 241, 0.7);
         }
     </style>
@@ -194,14 +264,30 @@
             <form action="{{ api_prefix }}/process/upload" method="post" enctype="multipart/form-data">
                 <input type="hidden" name="doc_type" value="{{ type }}">
 
-                <div class="upload-area" id="drop-zone">
-                    <span class="upload-icon">📤</span>
-                    <p id="file-label">Drag and drop files here or click to browse</p>
-                    <p style="font-size: 0.75rem; color: var(--text-dim); margin-top: 0.5rem;">Supported: PDF, DOCX,
-                        TXT, JSON</p>
-                    <input type="file" name="files" id="file-input" multiple onchange="handleFileSelect(this)">
-                    <div id="file-name" class="file-info"
-                        style="max-height: 250px; overflow-y: auto; text-align: left; padding: 0.5rem 1rem; border: 1px solid rgba(255,255,255,0.05); border-radius: 8px; margin-top: 1rem; scroll-behavior: smooth;"></div>
+                <div class="upload-area" id="drop-zone" onclick="document.getElementById('file-input').click()">
+                    <div style="pointer-events: none;">
+                        <span class="upload-icon">📤</span>
+                        <p id="file-label">Drag and drop files here or click to browse</p>
+                        <p style="font-size: 0.75rem; color: var(--text-dim); margin-top: 0.5rem;">Supported: PDF, DOCX, TXT, JSON</p>
+                    </div>
+                    <!-- Hidden input, triggered by clicking the drop zone -->
+                    <input type="file" name="files" id="file-input" multiple onchange="handleFileSelect(this)" style="display: none;">
+                </div>
+
+                <div id="file-table-container" class="file-table-container">
+                    <table class="file-table">
+                        <thead>
+                            <tr>
+                                <th>File Name</th>
+                                <th>Size</th>
+                                <th>Status</th>
+                                <th style="text-align: center; width: 60px;">Action</th>
+                            </tr>
+                        </thead>
+                        <tbody id="file-table-body">
+                            <!-- Files will be injected here -->
+                        </tbody>
+                    </table>
                 </div>
 
                 <button type="submit" class="btn btn-primary" id="submit-btn">
@@ -239,26 +325,41 @@
             updateSubmitButton();
         }
 
+        function formatBytes(bytes, decimals = 2) {
+            if (!+bytes) return '0 Bytes';
+            const k = 1024;
+            const dm = decimals < 0 ? 0 : decimals;
+            const sizes = ['Bytes', 'KB', 'MB', 'GB', 'TB'];
+            const i = Math.floor(Math.log(bytes) / Math.log(k));
+            return `${parseFloat((bytes / Math.pow(k, i)).toFixed(dm))} ${sizes[i]}`;
+        }
+
         function renderFileList() {
-            const fileNameDisplay = document.getElementById('file-name');
+            const tableContainer = document.getElementById('file-table-container');
+            const tbody = document.getElementById('file-table-body');
             const fileLabel = document.getElementById('file-label');
 
             if (selectedFiles.length > 0) {
                 fileLabel.innerText = `${selectedFiles.length} files selected`;
+                tableContainer.style.display = 'block';
 
-                let listHtml = '<ul style="list-style: none; padding: 0; margin: 0;">';
+                let listHtml = '';
                 selectedFiles.forEach((file, index) => {
                     listHtml += `
-                        <li style="margin-bottom: 8px; font-size: 0.85rem; display: flex; justify-content: space-between; align-items: center;">
-                            <span style="flex: 1; word-break: break-word;">• ${file.name}</span>
-                            <button type="button" onclick="removeFile(${index})" style="background: none; border: none; color: #ef4444; cursor: pointer; font-weight: bold; padding: 0 5px;" title="Remove file">×</button>
-                        </li>
+                        <tr>
+                            <td style="word-break: break-word;">${file.name}</td>
+                            <td>${formatBytes(file.size)}</td>
+                            <td><span class="status-badge">Ready</span></td>
+                            <td style="text-align: center;">
+                                <button type="button" class="action-btn" onclick="removeFile(${index})" title="Remove file">×</button>
+                            </td>
+                        </tr>
                     `;
                 });
-                listHtml += '</ul>';
-                fileNameDisplay.innerHTML = listHtml;
+                tbody.innerHTML = listHtml;
             } else {
-                fileNameDisplay.innerHTML = '';
+                tableContainer.style.display = 'none';
+                tbody.innerHTML = '';
                 fileLabel.innerText = "Drag and drop files here or click to browse";
             }
         }
@@ -290,6 +391,10 @@
             btn.disabled = true;
             btn.innerText = 'Uploading...';
             
+            // Save file info to sessionStorage to pass context to the progress page
+            const filesContext = selectedFiles.map(f => ({ name: f.name, size: f.size }));
+            sessionStorage.setItem('taxai_uploaded_files', JSON.stringify(filesContext));
+            
             try {
                 const docType = document.querySelector('input[name="doc_type"]').value;
                 const formData = new FormData();
@@ -306,8 +411,13 @@
                 if (response.ok) {
                     // Redirect to progress page
                     window.location.href = window.API_PREFIX + '/process/progress';
+                } else if (response.status === 409) {
+                    const data = await response.json();
+                    alert('Note: ' + (data.message || 'Processing already in progress. Please wait for the current job to finish.'));
+                    btn.disabled = false;
+                    btn.innerText = 'Start Processing Pipeline';
                 } else {
-                    alert('Upload failed. Please try again.');
+                    alert('Upload failed (Status ' + response.status + '). Please try again.');
                     btn.disabled = false;
                     btn.innerText = 'Start Processing Pipeline';
                 }

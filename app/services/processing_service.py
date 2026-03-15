@@ -110,9 +110,8 @@ class ProcessingService:
     # FILE TRIAGE
     # ---------------------------------------------------------
 
-    def process_unprocessed_files(self) -> list:
-
-        prefix = "raw/unprocessed/"
+    def process_unprocessed_files(self, session_id: str = None) -> list:
+        prefix = f"raw/unprocessed/{session_id}/" if session_id else "raw/unprocessed/"
         files = self.s3.list_files(prefix)
 
         results = []
@@ -145,10 +144,12 @@ class ProcessingService:
                 continue
 
             if self._is_book(text, page_count):
-                self.s3.move_file(file_key, f"raw/books/{filename}")
+                dest_key = f"raw/books/{session_id}/{filename}" if session_id else f"raw/books/{filename}"
+                self.s3.move_file(file_key, dest_key)
                 results.append({"file": filename, "status": "moved_to_books"})
             else:
-                self.s3.move_file(file_key, f"raw/documents/{filename}")
+                dest_key = f"raw/documents/{session_id}/{filename}" if session_id else f"raw/documents/{filename}"
+                self.s3.move_file(file_key, dest_key)
                 results.append({"file": filename, "status": "moved_to_documents"})
 
         if self.stats["total"] == 0:
@@ -169,24 +170,27 @@ class ProcessingService:
     # FULL PIPELINE
     # ---------------------------------------------------------
 
-    def run_full_pipeline(self):
+    def run_full_pipeline(self, session_id: str = None):
 
         try:
             self._reset_state()
             start_ts = time.time()
 
-            self.current_stage = "Scanning unprocessed folder"
-            self.process_unprocessed_files()
+            self.current_stage = "Processing uploaded files"
+            self.process_unprocessed_files(session_id=session_id)
 
-            files = self.s3.list_files("raw/documents/")
-            books = self.s3.list_files("raw/books/")
+            doc_prefix = f"raw/documents/{session_id}/" if session_id else "raw/documents/"
+            book_prefix = f"raw/books/{session_id}/" if session_id else "raw/books/"
+            
+            files = self.s3.list_files(doc_prefix)
+            books = self.s3.list_files(book_prefix)
             self.stats["total"] = len(files) + len(books)
 
             self.current_stage = "Processing documents"
-            self.process_documents()
+            self.process_documents(session_id=session_id)
 
             self.current_stage = "Processing books"
-            self.process_books()
+            self.process_books(session_id=session_id)
 
             PROCESSING_TIME_SECONDS.observe(time.time() - start_ts)
 
@@ -200,9 +204,9 @@ class ProcessingService:
     # DOCUMENT PROCESSING
     # ---------------------------------------------------------
 
-    def process_documents(self):
+    def process_documents(self, session_id: str = None):
 
-        prefix = "raw/documents/"
+        prefix = f"raw/documents/{session_id}/" if session_id else "raw/documents/"
         files = self.s3.list_files(prefix)
 
         results = []
@@ -423,9 +427,9 @@ class ProcessingService:
     # BOOK PROCESSING
     # ---------------------------------------------------------
 
-    def process_books(self):
+    def process_books(self, session_id: str = None):
 
-        prefix = "raw/books/"
+        prefix = f"raw/books/{session_id}/" if session_id else "raw/books/"
         files = self.s3.list_files(prefix)
 
         results = []
@@ -516,3 +520,35 @@ class ProcessingService:
             cleaned.append(line)
 
         return "\n".join(cleaned)
+
+    # ---------------------------------------------------------
+    # LOCK-AWARE WRAPPERS
+    # ---------------------------------------------------------
+
+    def _run_full_pipeline_with_lock(self, session_id: str, lock):
+        try:
+            self.run_full_pipeline(session_id=session_id)
+        finally:
+            lock.release()
+
+    def _run_doc_pipeline_with_lock(self, session_id: str, lock):
+        try:
+            self._reset_state()
+            self.process_documents(session_id=session_id)
+            self._finalize_state()
+        finally:
+            lock.release()
+
+    def _run_book_pipeline_with_lock(self, session_id: str, lock):
+        try:
+            self._reset_state()
+            self.process_books(session_id=session_id)
+            self._finalize_state()
+        finally:
+            lock.release()
+
+    def _run_pipeline_with_lock_release(self, lock):
+        try:
+            self.run_full_pipeline()
+        finally:
+            lock.release()

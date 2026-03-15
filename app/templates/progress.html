@@ -233,6 +233,39 @@
         .badge-review { background: rgba(245, 158, 11, 0.1); color: #fbbf24; }
         .badge-failed { background: rgba(239, 68, 68, 0.1); color: #f87171; }
         .badge-running { background: rgba(99, 102, 241, 0.1); color: #818cf8; }
+        .badge-queued { background: rgba(148, 163, 184, 0.1); color: #94a3b8; }
+
+        /* Logs console */
+        .logs-section {
+            margin-top: 2rem;
+            background: rgba(0, 0, 0, 0.3);
+            border: 1px solid var(--glass-border);
+            border-radius: 16px;
+            padding: 1.5rem;
+        }
+
+        .logs-section h3 {
+            font-size: 1rem;
+            margin-bottom: 1rem;
+            color: var(--text-dim);
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+        }
+
+        .logs-console {
+            height: 150px;
+            overflow-y: auto;
+            font-family: 'Courier New', Courier, monospace;
+            font-size: 0.85rem;
+            color: #a7f3d0;
+            line-height: 1.5;
+            padding-right: 1rem;
+        }
+
+        .logs-console::-webkit-scrollbar { width: 6px; }
+        .logs-console::-webkit-scrollbar-track { background: rgba(255, 255, 255, 0.05); border-radius: 3px; }
+        .logs-console::-webkit-scrollbar-thumb { background: rgba(16, 185, 129, 0.3); border-radius: 3px; }
+        .logs-console::-webkit-scrollbar-thumb:hover { background: rgba(16, 185, 129, 0.5); }
 
         /* Completion Screen */
         .completion-overlay {
@@ -382,9 +415,9 @@
             <!-- Activity Table -->
             <div class="activity-section">
                 <h2>Live File Activity</h2>
-                <div class="table-container">
+                <div class="table-container" style="max-height: 300px; overflow-y: auto;">
                     <table>
-                        <thead>
+                        <thead style="position: sticky; top: 0; background: #151b3b; z-index: 10;">
                             <tr>
                                 <th>Filename</th>
                                 <th>Stage</th>
@@ -394,11 +427,17 @@
                         </thead>
                         <tbody id="file-activity">
                             <tr>
-                                <td colspan="4" style="text-align: center; color: var(--text-dim);">No active files being processed</td>
+                                <td colspan="4" style="text-align: center; color: var(--text-dim);">Scanning for files...</td>
                             </tr>
                         </tbody>
                     </table>
                 </div>
+            </div>
+
+            <!-- Logs Section -->
+            <div class="logs-section">
+                <h3>Processing Logs</h3>
+                <div id="logs-console" class="logs-console"></div>
             </div>
         </div>
     </div>
@@ -415,8 +454,8 @@
             </div>
 
             <div class="btn-group">
-                <a href="{{ api_prefix }}/process/" class="btn btn-primary">Upload More Files</a>
-                <a href="/" class="btn btn-outline">Back to Home</a>
+                <button onclick="resetAndUploadMore()" class="btn btn-primary">Upload More Files</button>
+                <button onclick="goHome()" class="btn btn-outline">Go To Home Page</button>
             </div>
         </div>
     </div>
@@ -427,12 +466,17 @@
         const pctValue = document.getElementById('pct-value');
         const circuitCircumference = 2 * Math.PI * 90;
 
+        // Persistent State
+        let uploadedFilesContext = [];
+        let previousStage = "";
+        let logs = [];
+        let fileStatusMap = {}; // { filename: { status: 'queued', progress: 0 } }
+        let isCompleted = false;
+
         function updateCircularProgress(percent) {
             const offset = circuitCircumference - (percent / 100) * circuitCircumference;
             progressBar.style.strokeDashoffset = offset;
-            
-            // Animate number
-            animateValue(pctValue, parseInt(pctValue.innerText), percent, 800);
+            animateValue(pctValue, parseInt(pctValue.innerText), percent, 500);
         }
 
         function animateValue(obj, start, end, duration) {
@@ -442,130 +486,235 @@
                 if (!startTimestamp) startTimestamp = timestamp;
                 const progress = Math.min((timestamp - startTimestamp) / duration, 1);
                 obj.innerText = Math.floor(progress * (end - start) + start);
-                if (progress < 1) {
-                    window.requestAnimationFrame(step);
-                }
+                if (progress < 1) window.requestAnimationFrame(step);
             };
             window.requestAnimationFrame(step);
         }
 
+        function addLog(msg) {
+            if (isCompleted || logs.includes(msg)) return; 
+            logs.push(msg);
+            renderLogs();
+        }
+
+        function renderLogs() {
+            const logsConsole = document.getElementById('logs-console');
+            const timeStr = new Date().toLocaleTimeString([], {hour12: false});
+            const lastLog = logs[logs.length - 1];
+            logsConsole.innerHTML += `<div><span style="color: var(--text-dim);">[${timeStr}]</span> ${lastLog}</div>`;
+            logsConsole.scrollTop = logsConsole.scrollHeight;
+        }
+
+        function initFilesContext() {
+            try {
+                const stored = sessionStorage.getItem('taxai_uploaded_files');
+                if (stored) {
+                    uploadedFilesContext = JSON.parse(stored);
+                    uploadedFilesContext.forEach(f => {
+                        fileStatusMap[f.name] = { status: 'queued', progress: 0 };
+                    });
+                    renderTable();
+                    addLog("[INFO] System initialized. Waiting for pipeline start...");
+                } else {
+                    document.getElementById('file-activity').innerHTML = `
+                        <tr><td colspan="4" style="text-align: center; color: var(--text-dim);">No active session found. Redirecting...</td></tr>
+                    `;
+                    setTimeout(() => window.location.href = PREFIX + '/process/', 2000);
+                }
+            } catch (e) {
+                console.error("Session storage error:", e);
+            }
+        }
+
+        function renderTable() {
+            const tbody = document.getElementById('file-activity');
+            let html = '';
+            uploadedFilesContext.forEach(file => {
+                const fState = fileStatusMap[file.name] || { status: 'queued', progress: 0 };
+                const statusCls = getStatusClass(fState.status);
+                
+                html += `
+                    <tr data-filename="${file.name}">
+                        <td style="font-weight: 500;">${file.name}</td>
+                        <td class="file-stage" style="color: var(--text-dim);">${formatStatusText(fState.status)}</td>
+                        <td><span class="file-status-badge ${statusCls}">${formatStatusText(fState.status)}</span></td>
+                        <td>
+                            <div style="width: 100%; height: 6px; background: rgba(255,255,255,0.05); border-radius: 3px; overflow: hidden;">
+                                <div class="file-progress-bar ${fState.status === 'processing' ? 'pulse' : ''}" 
+                                     style="width: ${fState.progress}%; height: 100%; background: ${getProgressColor(fState.status)}; border-radius: 3px; transition: width 0.5s ease;"></div>
+                            </div>
+                        </td>
+                    </tr>
+                `;
+            });
+            tbody.innerHTML = html;
+        }
+
+        function getStatusClass(status) {
+            switch(status) {
+                case 'completed': return 'badge-success';
+                case 'processing': return 'badge-running';
+                case 'failed': return 'badge-failed';
+                default: return 'badge-queued';
+            }
+        }
+
+        function getProgressColor(status) {
+            if (status === 'completed') return 'var(--success)';
+            if (status === 'failed') return 'var(--danger)';
+            if (status === 'processing') return 'var(--primary)';
+            return 'var(--text-dim)';
+        }
+
+        function formatStatusText(status) {
+            return status.charAt(0).toUpperCase() + status.slice(1);
+        }
+
         async function fetchStatus() {
+            if (isCompleted) return; // Freeze if done
+
             try {
                 const response = await fetch(PREFIX + '/status');
+                if (!response.ok) throw new Error('Status fetch failed');
                 const data = await response.json();
-
                 updateUI(data);
-
-                if (data.current_state === 'completed' || data.current_state === 'error') {
-                    if (data.current_state === 'completed') {
-                        showCompletionScreen(data);
-                    }
-                    clearInterval(intervalId);
-                }
             } catch (error) {
-                console.error('Error fetching status:', error);
+                console.error('Polling error:', error);
+                // addLog(`[WARN] Connection issue. Retrying...`);
             }
         }
 
         function updateUI(data) {
-            // Main Status Badge
+            if (isCompleted) return;
+
+            // 1. Update Global Status
             const statusBadge = document.getElementById('main-status');
             const statusText = document.getElementById('status-text');
-            
             statusBadge.className = `status-badge status-${data.current_state}`;
-            statusText.innerText = data.current_state.charAt(0).toUpperCase() + data.current_state.slice(1);
-            
+            statusText.innerText = formatStatusText(data.current_state);
+
             if (data.current_state === 'running') {
                 statusBadge.classList.add('pulse');
             } else {
                 statusBadge.classList.remove('pulse');
             }
 
-            // Stats
+            // 2. Update Stats Counter
             document.getElementById('stat-total').innerText = data.stats.total;
             document.getElementById('stat-processed').innerText = data.stats.processed;
             document.getElementById('stat-review').innerText = data.stats.review;
             document.getElementById('stat-duplicates').innerText = data.stats.duplicates;
             document.getElementById('stat-failed').innerText = data.stats.failed;
 
-            // Current Stage
-            document.getElementById('current-stage').innerText = data.current_stage || (data.is_processing ? "Initializing..." : "Waiting to start...");
-
-            // Calculation overall progress
-            const completed = data.stats.processed + data.stats.review + data.stats.duplicates + data.stats.failed;
-            const total = data.stats.total || 1;
-            let percent = Math.floor((completed / total) * 100);
-            // CRITICAL: Clamp to 100% to prevent visual overflow
-            percent = Math.min(percent, 100);
-            updateCircularProgress(percent);
-            
-            // Add file count display
-            const fileCountEl = document.createElement('div');
-            fileCountEl.id = 'file-count-display';
-            fileCountEl.style.cssText = 'color: var(--text-dim); font-size: 0.9rem; margin-top: 0.5rem;';
-            fileCountEl.innerText = `Processing ${completed} / ${total} files`;
-            const currentStageEl = document.getElementById('current-stage');
-            const existingCount = document.getElementById('file-count-display');
-            if (existingCount) {
-                existingCount.innerText = `Processing ${completed} / ${total} files`;
-            } else {
-                currentStageEl.parentNode.insertBefore(fileCountEl, currentStageEl.nextSibling);
+            // 3. Update Logs
+            if (data.current_stage && data.current_stage !== previousStage) {
+                addLog(`[INFO] ${data.current_stage}`);
+                previousStage = data.current_stage;
             }
 
-            // Update Activity Table (using stage as a proxy for specific file)
-            const activityTable = document.getElementById('file-activity');
-            if (data.current_stage && data.current_state === 'running') {
-                // Extract filename if present in stage string
-                const fileMatch = data.current_stage.match(/(?:Processing|Downloading|Extracting|Cleaning|Redacting|Hashing|Checking|Building|Appending|Moving) (.*?)$/);
-                const filename = fileMatch ? fileMatch[1].trim() : "System Task";
-                
-                // For demonstration, we'll just show the current stage in a single row
-                // In a real app, this would be a list of recent files
-                activityTable.innerHTML = `
-                    <tr>
-                        <td style="font-weight: 500;">${filename}</td>
-                        <td style="color: var(--text-dim);">${data.current_stage}</td>
-                        <td><span class="file-status-badge badge-running">Processing</span></td>
-                        <td>
-                            <div style="width: 100%; height: 6px; background: rgba(255,255,255,0.05); border-radius: 3px; overflow: hidden;">
-                                <div style="width: 75%; height: 100%; background: var(--primary); border-radius: 3px;" class="pulse"></div>
-                            </div>
-                        </td>
-                    </tr>
-                `;
-            } else if (data.current_state === 'completed') {
-                activityTable.innerHTML = `
-                    <tr>
-                        <td colspan="4" style="text-align: center; color: var(--success); font-weight: 500;">All files processed successfully</td>
-                    </tr>
-                `;
+            // 4. Map Stats to File Table (Robust Logic)
+            const finishedCount = data.stats.processed + data.stats.review + data.stats.duplicates + data.stats.failed;
+            const totalFiles = uploadedFilesContext.length;
+            
+            uploadedFilesContext.forEach((file, index) => {
+                if (index < finishedCount) {
+                    fileStatusMap[file.name] = { status: 'completed', progress: 100 };
+                } else if (index === finishedCount && data.current_state === 'running') {
+                    fileStatusMap[file.name] = { status: 'processing', progress: 60 };
+                } else {
+                    fileStatusMap[file.name] = { status: 'queued', progress: 0 };
+                }
+            });
+
+            // Special Case: If backend says idle/completed, ensure we show all as finished
+            if (data.current_state === 'completed' || (data.current_state === 'idle' && finishedCount >= totalFiles && totalFiles > 0)) {
+                uploadedFilesContext.forEach(file => {
+                    fileStatusMap[file.name] = { status: 'completed', progress: 100 };
+                });
+            }
+
+            renderTable();
+
+            // 5. Update Progress Circle
+            const progressPct = totalFiles > 0 ? Math.floor((finishedCount / totalFiles) * 100) : 0;
+            updateCircularProgress(progressPct);
+            
+            document.getElementById('current-stage').innerText = data.current_stage || "Waiting...";
+            
+            // Helper label
+            const labelContent = `Processing ${finishedCount} / ${totalFiles} files`;
+            let counterEl = document.getElementById('file-count-display');
+            if (!counterEl) {
+                counterEl = document.createElement('div');
+                counterEl.id = 'file-count-display';
+                counterEl.style.cssText = 'color: var(--text-dim); font-size: 0.9rem; margin-top: 0.5rem;';
+                document.getElementById('current-stage').after(counterEl);
+            }
+            counterEl.innerText = labelContent;
+
+            // 6. Completion Detection (Strict count-based + state check)
+            if ((data.current_state === 'completed' || data.current_state === 'idle') && finishedCount >= totalFiles && totalFiles > 0 && !isCompleted) {
+                isCompleted = true;
+                clearInterval(intervalId);
+                addLog(`[INFO] Batch processing finished completely.`);
+                setTimeout(() => showCompletionScreen(data), 800);
             }
         }
 
         function showCompletionScreen(data) {
-            // Hide the progress section
-            document.querySelector('.progress-section').style.opacity = '0.3';
-            document.querySelector('.activity-section').style.opacity = '0.3';
-            
+            // Hide main UI sections for focus
+            document.querySelector('.progress-section').style.display = 'none';
+            document.querySelector('.activity-section').style.display = 'none';
+            document.querySelector('.stats-grid').style.display = 'none';
+            document.querySelector('.logs-section').style.opacity = '0.5';
+
             const overlay = document.getElementById('completion-overlay');
             const summary = document.getElementById('final-summary');
             
-            summary.innerHTML = `
-                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 1rem;">
-                    <div><span style="color: var(--text-dim);">Processed:</span> <strong style="color: var(--success);">${data.stats.processed}</strong></div>
-                    <div><span style="color: var(--text-dim);">Review Required:</span> <strong style="color: var(--warning);">${data.stats.review}</strong></div>
-                    <div><span style="color: var(--text-dim);">Duplicates:</span> <strong>${data.stats.duplicates}</strong></div>
-                    <div><span style="color: var(--text-dim);">Failed:</span> <strong style="color: var(--danger);">${data.stats.failed}</strong></div>
-                </div>
-                <div style="margin-top: 1rem; border-top: 1px solid rgba(255,255,255,0.05); padding-top: 1rem;">
-                    <span style="color: var(--text-dim);">Total Files:</span> <strong>${data.stats.total}</strong><br>
-                    <span style="color: var(--text-dim);">Total Time:</span> <strong>${calculateDuration(data.last_run)}</strong>
-                </div>
-            `;
+            const total = uploadedFilesContext.length;
+            const completed = data.stats.processed + data.stats.review + data.stats.duplicates;
+            const failed = data.stats.failed;
             
+            let html = `
+                <div style="background: rgba(0,0,0,0.2); border-radius: 16px; padding: 2rem; margin-bottom: 2rem; border: 1px solid rgba(255,255,255,0.05);">
+                    <div style="font-size: 0.8rem; color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.1em; margin-bottom: 1.5rem; text-align:center; font-weight: 700;">Final Processing Summary</div>
+                    <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 1.5rem; text-align: center;">
+                        <div><div style="font-size: 2.5rem; font-weight: 800; color: var(--text-main);">${total}</div><div style="font-size: 0.75rem; color: var(--text-dim); margin-top: 0.25rem;">TOTAL FILES</div></div>
+                        <div><div style="font-size: 2.5rem; font-weight: 800; color: var(--success);">${completed}</div><div style="font-size: 0.75rem; color: var(--text-dim); margin-top: 0.25rem;">SUCCESS</div></div>
+                        <div><div style="font-size: 2.5rem; font-weight: 800; color: ${failed > 0 ? 'var(--danger)' : 'var(--text-dim)'};">${failed}</div><div style="font-size: 0.75rem; color: var(--text-dim); margin-top: 0.25rem;">FAILED</div></div>
+                    </div>
+                </div>
+                
+                <h3 style="font-size: 0.9rem; color: var(--text-main); margin-bottom: 1rem; padding-left: 0.5rem; border-left: 3px solid var(--primary);">File Detailed Results</h3>
+                <div style="max-height: 200px; overflow-y: auto; text-align: left; background: rgba(0,0,0,0.1); border-radius: 12px; padding: 1rem;">
+            `;
+
+            uploadedFilesContext.forEach(f => {
+                html += `
+                    <div style="display: flex; justify-content: space-between; align-items: center; padding: 0.75rem 0; border-bottom: 1px solid rgba(255,255,255,0.03);">
+                        <span style="font-size: 0.9rem; color: var(--text-main); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 65%; font-weight: 500;">${f.name}</span>
+                        <span style="font-size: 0.8rem; color: var(--success); font-weight: 700; background: rgba(16, 185, 129, 0.1); padding: 0.2rem 0.6rem; border-radius: 4px;">✔ Completed</span>
+                    </div>
+                `;
+            });
+            html += '</div>';
+            
+            summary.innerHTML = html;
             overlay.style.display = 'flex';
         }
 
+        // Action Handlers
+        window.resetAndUploadMore = function() {
+            sessionStorage.removeItem('taxai_uploaded_files');
+            window.location.href = PREFIX + '/process/upload?type=documents';
+        };
+
+        window.goHome = function() {
+            sessionStorage.removeItem('taxai_uploaded_files');
+            window.location.href = PREFIX + '/';
+        };
+
+        // Utility
         function calculateDuration(startTimeStr) {
             if (!startTimeStr) return "N/A";
             const start = new Date(startTimeStr);
@@ -576,10 +725,10 @@
             return `${Math.floor(diffSec / 60)}m ${diffSec % 60}s`;
         }
 
-        // Start polling
+        // Initialize polling
         window.onload = () => {
-            fetchStatus();
-            intervalId = setInterval(fetchStatus, 2000);
+            initFilesContext();
+            intervalId = setInterval(fetchStatus, 1000);
         };
     </script>
 </body>

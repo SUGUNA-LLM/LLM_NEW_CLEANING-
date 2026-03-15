@@ -8,3 +8,7 @@ __pycache__/
 .coverage
 
 venv311
+
+logs 
+output
+temp

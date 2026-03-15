@@ -27,9 +27,8 @@ document.addEventListener("DOMContentLoaded", () => {
     initializeUploadComponent();
 
     // ===== PROGRESS POLLING (EXISTING) =====
-    if (window.location.pathname === (PREFIX + "/process/progress")) {
-        initializeProgressPage();
-    }
+    // Note: Progress polling is now handled directly by inline scripts in progress.html
+    // This removes duplicate/conflicting logic.
 });
 
 /**
@@ -339,67 +338,4 @@ function initializeUploadComponent() {
         updateUploadButton();
     });
 }
-
-/**
- * Initialize the progress polling page
- */
-function initializeProgressPage() {
-    const stateEl = document.getElementById("state");
-    const stageEl = document.getElementById("stage");
-    const lastRunEl = document.getElementById("last-run");
-    const cards = {
-        processed: document.getElementById("stat-processed"),
-        review: document.getElementById("stat-review"),
-        duplicates: document.getElementById("stat-duplicates"),
-        failed: document.getElementById("stat-failed"),
-        total: document.getElementById("stat-total"),
-    };
-    const bar = document.getElementById("progress-bar");
-    const log = document.getElementById("activity-log");
-
-    let pollingInterval = null;
-    
-    async function pollStatus() {
-        try {
-            const res = await fetch(PREFIX + "/status");
-            const data = await res.json();
-            stateEl.textContent = data.current_state;
-            stageEl.textContent = data.current_stage || "-";
-            lastRunEl.textContent = data.last_run || "-";
-            Object.keys(cards).forEach((k) => {
-                cards[k].textContent = data.stats[k] || 0;
-            });
-            const total = data.stats.total || 0;
-            const done = data.stats.processed + data.stats.review + data.stats.duplicates + data.stats.failed;
-            const percent = total ? Math.floor((done / total) * 100) : 0;
-            bar.style.width = percent + "%";
-            const entry = `[${new Date().toLocaleTimeString()}] state=${data.current_state} stage=${data.current_stage}`;
-            log.textContent += entry + "\n";
-            log.scrollTop = log.scrollHeight;
-            
-            // CRITICAL FIX: Stop polling when processing completes or errors
-            // This prevents infinite loops and console spam after completion
-            if (data.current_state === "completed" || data.current_state === "error") {
-                clearInterval(pollingInterval);
-                console.log(`[POLLING] Stopped - State is ${data.current_state}`);
-                
-                // Add completion message to log
-                if (data.current_state === "completed") {
-                    const finalEntry = "\n✓ PROCESSING COMPLETED SUCCESSFULLY\n";
-                    log.textContent += finalEntry;
-                } else if (data.current_state === "error") {
-                    const errorEntry = "\n✗ PROCESSING FAILED\nError: " + (data.error || "Unknown error") + "\n";
-                    log.textContent += errorEntry;
-                }
-                log.scrollTop = log.scrollHeight;
-            }
-        } catch (e) {
-            console.error("status poll error", e);
-        }
-    }
-
-    // Start polling at 2-second intervals
-    pollingInterval = setInterval(pollStatus, 2000);
-    // Execute immediately on page load to show initial status
-    pollStatus();
-}
+
