@@ -17,4 +17,7 @@ class Settings:
     # Default server port for the standalone runner (main.py)
     SERVER_PORT: int = int(os.getenv("SERVER_PORT", 5000))
 
+    # Minimum text length for successful extraction
+    MIN_TEXT_EXTRACTED: int = int(os.getenv("MIN_TEXT_EXTRACTED", 50))
+
 settings = Settings()

@@ -296,7 +296,7 @@ Text:
 
                 try:
                     result=json.loads(content)
-                except:
+                except Exception:
                     match=re.search(r'\{.*?\}',content,re.DOTALL)
                     if not match:
                         raise Exception("No JSON in response")

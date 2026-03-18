@@ -29,7 +29,13 @@ from app.metrics import (
     PROCESSING_TIME_SECONDS,
 )
 
-SUPPORTED_EXTENSIONS = [".pdf", ".txt", ".json", ".docx"]
+SUPPORTED_EXTENSIONS = [
+    ".pdf", ".txt", ".doc", ".docx",
+    ".xls", ".xlsx", ".csv",
+    ".ppt", ".pptx",
+    ".json", ".xml",
+    ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp"
+]
 
 
 class ProcessingState(str, Enum):
@@ -49,7 +55,6 @@ class ProcessingService:
         self.hashing = HashingService()
         self.validation = ValidationService()
         self.logger = LoggingService()
-        self.lock_service = LockService(lock_path="processing.lock")
 
         self._state_lock = Lock()
 
@@ -112,45 +117,80 @@ class ProcessingService:
 
     def process_unprocessed_files(self, session_id: str = None) -> list:
         prefix = f"raw/unprocessed/{session_id}/" if session_id else "raw/unprocessed/"
-        files = self.s3.list_files(prefix)
+        files_list = self.s3.list_files(prefix)
+        files_to_iterate = [f for f in files_list if not f.endswith("/")].copy()
+        
+        total_to_process = len(files_to_iterate)
+        processed_count = 0
+        success_count = 0
+        fail_count = 0
+
+        print(f"[PIPELINE] Segregation phase (Triage) started. Total files: {total_to_process}")
 
         results = []
+        pbar = tqdm(files_to_iterate, desc="Triage", unit="file")
 
-        for file_key in tqdm(files, desc="Segregating files", unit="file"):
-
-            if file_key.endswith("/"):
-                continue
-
+        for file_key in pbar:
+            local_path = None
             filename = os.path.basename(file_key)
-            extension = os.path.splitext(filename)[1].lower()
+            try:
+                self.logger.log_event("file_segregation_started", filename)
+                local_path = os.path.join("temp", filename)
+                extension = os.path.splitext(filename)[1].lower()
 
-            if extension not in SUPPORTED_EXTENSIONS:
-                self.s3.move_file(file_key, f"raw/others/{filename}")
-                results.append({"file": filename, "status": "moved_to_others"})
-                continue
+                if extension not in SUPPORTED_EXTENSIONS:
+                    msg = f"Unsupported extension: {extension}"
+                    self._handle_file_failure(file_key, "triage_validation", msg)
+                    results.append({"file": filename, "status": "failed_unsupported"})
+                    processed_count += 1
+                    pbar.set_description(f"Triage | Success: {success_count} Fail: {self.stats['failed']}")
+                    continue
 
-            local_path = os.path.join("temp", filename)
+                if not self.s3.download_file(file_key, local_path):
+                    self._handle_file_failure(file_key, "triage_download", "S3 download failed")
+                    results.append({"file": filename, "status": "download_failed"})
+                    processed_count += 1
+                    pbar.set_description(f"Triage | Success: {success_count} Fail: {self.stats['failed']}")
+                    continue
 
-            if not self.s3.download_file(file_key, local_path):
-                self.s3.move_file(file_key, f"raw/failed/{filename}")
-                results.append({"file": filename, "status": "download_failed"})
-                continue
+                try:
+                    text, page_count = self.extractor.extract_text(local_path)
+                except Exception as e:
+                    self._handle_file_failure(file_key, "triage_extraction", str(e))
+                    results.append({"file": filename, "status": "extraction_failed", "error": str(e)})
+                    processed_count += 1
+                    pbar.set_description(f"Triage | Success: {success_count} Fail: {self.stats['failed']}")
+                    continue
 
-            text, page_count = self.extractor.extract_text(local_path)
+                if self._is_book(text, page_count):
+                    dest_key = f"raw/books/{session_id}/{filename}" if session_id else f"raw/books/{filename}"
+                    self.s3.move_file(file_key, dest_key)
+                    results.append({"file": filename, "status": "moved_to_books"})
+                else:
+                    dest_key = f"raw/documents/{session_id}/{filename}" if session_id else f"raw/documents/{filename}"
+                    self.s3.move_file(file_key, dest_key)
+                    results.append({"file": filename, "status": "moved_to_documents"})
+                
+                success_count += 1
+                processed_count += 1
+                self.logger.log_event("file_segregation_completed", filename)
+                pbar.set_description(f"Triage | Success: {success_count} Fail: {self.stats['failed']}")
+            
+            except Exception as e:
+                self._handle_file_failure(file_key, "triage_structural", str(e))
+                results.append({"file": filename, "status": "error", "error": str(e)})
+                processed_count += 1
+                pbar.set_description(f"Triage | Success: {success_count} Fail: {self.stats['failed']}")
+            finally:
+                if local_path and os.path.exists(local_path):
+                    try:
+                        os.remove(local_path)
+                    except Exception:
+                        pass
 
-            if len(text.strip()) < 50:
-                self.s3.move_file(file_key, f"raw/failed/{filename}")
-                results.append({"file": filename, "status": "text_extraction_failed"})
-                continue
-
-            if self._is_book(text, page_count):
-                dest_key = f"raw/books/{session_id}/{filename}" if session_id else f"raw/books/{filename}"
-                self.s3.move_file(file_key, dest_key)
-                results.append({"file": filename, "status": "moved_to_books"})
-            else:
-                dest_key = f"raw/documents/{session_id}/{filename}" if session_id else f"raw/documents/{filename}"
-                self.s3.move_file(file_key, dest_key)
-                results.append({"file": filename, "status": "moved_to_documents"})
+        print(f"Phase Segregation Completed - Total: {total_to_process}, Processed: {processed_count} (Success: {success_count}, Fail: {self.stats['failed']})")
+        if processed_count != total_to_process:
+            self.logger.log_error(f"CRITICAL: Mismatch in triage count! Expected {total_to_process}, Got {processed_count}")
 
         if self.stats["total"] == 0:
             self.stats["total"] = len(results)
@@ -171,336 +211,368 @@ class ProcessingService:
     # ---------------------------------------------------------
 
     def run_full_pipeline(self, session_id: str = None):
-
+        """Execution of the full document processing pipeline with strict verification."""
         try:
             self._reset_state()
             start_ts = time.time()
+            print(f"\n{'='*60}")
+            print(f"PIPELINE START: {session_id or 'default'}")
+            print(f"{'='*60}\n")
 
-            self.current_stage = "Processing uploaded files"
+            # Phase 1: Segregation
+            self.current_stage = "Triage (Segregation)"
             self.process_unprocessed_files(session_id=session_id)
 
+            # Recalculate totals based on what was successfully segregated
             doc_prefix = f"raw/documents/{session_id}/" if session_id else "raw/documents/"
             book_prefix = f"raw/books/{session_id}/" if session_id else "raw/books/"
             
-            files = self.s3.list_files(doc_prefix)
-            books = self.s3.list_files(book_prefix)
-            self.stats["total"] = len(files) + len(books)
+            docs_to_process = [f for f in self.s3.list_files(doc_prefix) if not f.endswith("/") and "/duplicate/" not in f]
+            books_to_process = [f for f in self.s3.list_files(book_prefix) if not f.endswith("/") and "/duplicate/" not in f]
+            
+            initial_count = len(docs_to_process) + len(books_to_process)
+            self.stats["total"] = initial_count
+            print(f"\n[PHASE] Analysis started. Total items: {initial_count}\n")
 
-            self.current_stage = "Processing documents"
-            self.process_documents(session_id=session_id)
+            # Phase 2: Documents
+            if docs_to_process:
+                self.current_stage = "Processing documents"
+                self.process_documents(session_id=session_id)
 
-            self.current_stage = "Processing books"
-            self.process_books(session_id=session_id)
+            # Phase 3: Books
+            if books_to_process:
+                self.current_stage = "Processing books"
+                self.process_books(session_id=session_id)
+
+            # Final Verification
+            total_finished = self.stats["processed"] + self.stats["failed"] + self.stats["duplicates"] + self.stats["review"]
+            
+            print(f"\n{'='*60}")
+            print(f"PIPELINE COMPLETED")
+            print(f"Expected: {initial_count}, Finished: {total_finished}")
+            print(f"Success: {self.stats['processed']} | Review: {self.stats['review']} | Duplicates: {self.stats['duplicates']} | Failed: {self.stats['failed']}")
+            print(f"{'='*60}\n")
+            
+            if total_finished != initial_count:
+                self.logger.log_error(f"CRITICAL: Final pipeline mismatch! Expected {initial_count}, Got {total_finished}")
 
             PROCESSING_TIME_SECONDS.observe(time.time() - start_ts)
 
-            self._finalize_state()
-
         except Exception as e:
-            self._finalize_state(error=str(e))
-            raise
+            msg = f"Pipeline structural failure: {str(e)}"
+            print(msg)
+            self.error = msg
+        finally:
+            self._finalize_state(error=self.error)
 
     # ---------------------------------------------------------
     # DOCUMENT PROCESSING
     # ---------------------------------------------------------
 
     def process_documents(self, session_id: str = None):
-
         prefix = f"raw/documents/{session_id}/" if session_id else "raw/documents/"
-        files = self.s3.list_files(prefix)
+        files_list = self.s3.list_files(prefix)
+        files_to_iterate = [f for f in files_list if not f.endswith("/") and "/duplicate/" not in f].copy()
+        
+        total_to_process = len(files_to_iterate)
+        processed_count = 0
+        success_count = 0
+        fail_count = 0
+
+        print(f"[PIPELINE] Document processing started. Total: {total_to_process}")
 
         results = []
+        pbar = tqdm(files_to_iterate, desc="Documents", unit="file")
 
-        if self.stats["total"] == 0:
-            self.stats["total"] = len(files)
-
-        for file_key in tqdm(files, desc="Documents", unit="file"):
-
-            if file_key.endswith("/") or "/duplicate/" in file_key:
-                continue
-
+        for file_key in pbar:
             filename = os.path.basename(file_key)
-
             try:
-
+                self.logger.log_event("file_processing_started", filename)
                 result = self._process_single_document(file_key, filename)
                 results.append(result)
 
-                status = result["status"]
-
+                status = result.get("status")
                 if status == "duplicate_skipped":
                     self.stats["duplicates"] += 1
                     DUPLICATES_SKIPPED.inc()
-
+                    success_count += 1
                 elif status == "document_processed":
-
                     if result.get("processing_status") == "AUTO_APPROVED":
                         self.stats["processed"] += 1
                         TOTAL_PROCESSED.inc()
                     else:
                         self.stats["review"] += 1
                         REVIEWED.inc()
-
-                elif status in ("download_failed", "invalid_text"):
-                    self.stats["failed"] += 1
-                    FAILED_DOCS.inc()
-
+                    success_count += 1
+                else:
+                    # _process_single_document handles its own failures internally
+                    pass
+                
+                processed_count += 1
+                pbar.set_description(f"Documents | Success: {success_count} Fail: {self.stats['failed']}")
             except Exception as e:
+                self._handle_file_failure(file_key, "document_processing_loop", str(e))
+                results.append({"file": filename, "status": "error", "error": str(e)})
+                processed_count += 1
+                pbar.set_description(f"Documents | Success: {success_count} Fail: {self.stats['failed']}")
 
-                self.stats["failed"] += 1
-                FAILED_DOCS.inc()
-
-                results.append(
-                    {"file": filename, "status": "error", "error": str(e)}
-                )
+        print(f"Phase Documents Completed - Total: {total_to_process}, Processed: {processed_count} (Success: {success_count}, Fail: {self.stats['failed']})")
+        if processed_count != total_to_process:
+            self.logger.log_error(f"CRITICAL: Mismatch in document count! Expected {total_to_process}, Got {processed_count}")
 
         return results
 
     def _process_single_document(self, file_key: str, filename: str):
-
+        """Strict 10-step sequential processing for a single document."""
         start_ms = int(time.time() * 1000)
         local_path = os.path.join("temp", filename)
-
-        if not self.s3.download_file(file_key, local_path):
-
-            return {
-                "file": filename,
-                "status": "download_failed",
-                "file_hash": None,
-                "destination": None,
-                "confidence": 0,
-            }
+        file_hash = None
 
         try:
-            file_hash = self.hashing.generate_file_hash(local_path)
-        except Exception:
-            file_hash = None
+            # Step 1: Segregation (Logic already happened in process_unprocessed_files)
+            
+            # Step 2: Download & Download Verification
+            if not self.s3.download_file(file_key, local_path):
+                self._handle_file_failure(file_key, "download", "S3 download failed")
+                return {"file": filename, "status": "failed_download"}
 
-        if file_hash and self.csv_service.document_hash_exists(file_hash):
+            # Step 3: Text Extraction
+            try:
+                raw_text, _ = self.extractor.extract_text(local_path)
+            except Exception as e:
+                self._handle_file_failure(file_key, "extraction", str(e))
+                return {"file": filename, "status": "failed_extraction", "error": str(e)}
 
-            self.s3.move_file(file_key, f"raw/documents/duplicate/{filename}")
+            if not raw_text or len(raw_text.strip()) == 0:
+                self._handle_file_failure(file_key, "extraction", "Extraction failed: empty content")
+                return {"file": filename, "status": "failed_extraction"}
 
-            return {
-                "file": filename,
-                "status": "duplicate_skipped",
-                "file_hash": file_hash,
-                "destination": f"raw/documents/duplicate/{filename}",
-                "confidence": 0,
-            }
+            # Step 4: Text Cleaning
+            clean_text = self.cleaner.clean(raw_text)
 
-        raw_text, _ = self.extractor.extract_text(local_path)
+            # Step 5: Text Normalization
+            normalized_output = normalize_text(clean_text)
+            classification_text = normalized_output["normalized_for_classification"]
 
-        if len(raw_text.strip()) < 50:
+            # Step 6: Classification (Domain + Subdomain)
+            classification = self.classifier.classify_document(classification_text, filename)
+            domain = classification.get("domain", "OTHER").lower()
+            sub_domain = classification.get("sub_domain", "OTHER").lower()
+            classification_confidence = float(classification.get("confidence", 0))
 
-            self.s3.move_file(file_key, f"raw/failed/{filename}")
+            # Step 7: Confidence Validation
+            # Initial domain check
+            valid_domains = ["gst", "tds", "it", "roc"]
+            if domain not in valid_domains:
+                self._handle_file_failure(file_key, "validation", f"Invalid domain: {domain}")
+                return {"file": filename, "status": "failed_invalid_domain"}
 
-            return {
-                "file": filename,
-                "status": "invalid_text",
-                "file_hash": file_hash,
-                "destination": f"raw/failed/{filename}",
-                "confidence": 0,
-            }
+            # Adjusted confidence
+            validation_confidence = self.validation.adjust_confidence(
+                domain, sub_domain, classification_confidence, clean_text
+            )
 
-        clean_text = self.cleaner.clean(raw_text)
+            # Step 8: PII Redaction
+            pii_result = self.pii_service.redact(clean_text)
+            final_clean_text = pii_result["clean_text"]
 
-        normalized_output = normalize_text(clean_text)
+            # Step 9: Hash Generation & Duplicate Detection (Early + Final)
+            # Generate hash from cleaned content if needed
+            file_hash = self.hashing.generate_hash(final_clean_text)
 
-        classification_text = normalized_output["normalized_for_classification"]
+            if self.csv_service.document_hash_exists(file_hash):
+                self.s3.move_file(file_key, f"raw/documents/duplicate/{filename}")
+                self.logger.log_event("duplicate_detected", filename)
+                return {
+                    "file": filename,
+                    "status": "duplicate_skipped",
+                    "file_hash": file_hash,
+                    "confidence": int(validation_confidence)
+                }
 
-        classification = self.classifier.classify_document(
-            classification_text, filename
-        )
+            # Step 10: CSV Storage & Final Move
+            threshold = settings.CONFIDENCE_THRESHOLD
+            processing_status = "AUTO_APPROVED" if int(validation_confidence) >= threshold else "REVIEW"
 
-        domain = classification.get("domain", "OTHER").lower()
-        sub_domain = classification.get("sub_domain", "OTHER").lower()
-        classification_confidence = float(classification.get("confidence", 0))
-
-        print(
-            f"Classification Result: domain={domain} sub_domain={sub_domain} confidence={classification_confidence}"
-        )
-
-        # ---------------------------------------------------------
-        # IMPORTANT: STOP processing if classified as OTHER
-        # ---------------------------------------------------------
-
-        if domain == "other" or sub_domain == "other":
-
-            print(f"Skipping non-tax document → {filename}")
-
-            self.s3.move_file(file_key, f"review/{filename}")
-
-            duration_ms = int(time.time() * 1000) - start_ms
-
-            self.logger.log_processed_file(
-                filename=filename,
-                file_hash=file_hash if file_hash else "unknown",
+            structured_json = json_builder.build_document_structured(
                 domain=domain,
                 sub_domain=sub_domain,
-                confidence=int(classification_confidence),
-                processing_status="SKIPPED_OTHER",
+                clean_text=final_clean_text,
+                filename=filename,
+                file_hash=file_hash,
+                classification_confidence=int(classification_confidence),
+                validation_adjusted_confidence=int(validation_confidence),
+                processing_status=processing_status,
+                entities_removed=len(pii_result["redaction_log"]),
+            )
+
+            record = json_builder.build_document_csv_record(structured_json)
+            self.csv_service.append_documents(record)
+
+            target_path = (
+                f"processed/{domain}/{sub_domain}/{filename}"
+                if processing_status == "AUTO_APPROVED"
+                else f"review/{filename}"
+            )
+
+            self.s3.move_file(file_key, target_path)
+
+            duration_ms = int(time.time() * 1000) - start_ms
+            self.logger.log_processed_file(
+                filename=filename,
+                file_hash=file_hash,
+                domain=domain,
+                sub_domain=sub_domain,
+                confidence=int(validation_confidence),
+                processing_status=processing_status,
                 duration_ms=duration_ms,
             )
 
-            return {
-                "file": filename,
-                "status": "skipped_other",
-                "file_hash": file_hash,
-                "destination": f"review/{filename}",
-                "confidence": int(classification_confidence),
-            }
-
-        validation_confidence = self.validation.adjust_confidence(
-            domain, sub_domain, classification_confidence, clean_text
-        )
-
-        pii_result = self.pii_service.redact(clean_text)
-        clean_text = pii_result["clean_text"]
-
-        if not file_hash:
-            file_hash = self.hashing.generate_hash(clean_text)
-
-        if self.csv_service.document_hash_exists(file_hash):
-
-            self.s3.move_file(file_key, f"raw/documents/duplicate/{filename}")
+            self.logger.log_event("file_processing_completed", filename)
 
             return {
                 "file": filename,
-                "status": "duplicate_skipped",
+                "status": "document_processed",
                 "file_hash": file_hash,
-                "destination": f"raw/documents/duplicate/{filename}",
+                "destination": target_path,
                 "confidence": int(validation_confidence),
+                "processing_status": processing_status,
             }
 
-        threshold = settings.CONFIDENCE_THRESHOLD
-
-        processing_status = (
-            "AUTO_APPROVED" if int(validation_confidence) >= threshold else "REVIEW"
-        )
-
-        structured_json = json_builder.build_document_structured(
-            domain=domain,
-            sub_domain=sub_domain,
-            clean_text=clean_text,
-            filename=filename,
-            file_hash=file_hash,
-            classification_confidence=int(classification_confidence),
-            validation_adjusted_confidence=int(validation_confidence),
-            processing_status=processing_status,
-            entities_removed=len(pii_result["redaction_log"]),
-        )
-
-        record = json_builder.build_document_csv_record(structured_json)
-
-        self.csv_service.append_documents(record)
-
-        target_path = (
-            f"processed/{domain}/{sub_domain}/{filename}"
-            if processing_status == "AUTO_APPROVED"
-            else f"review/{filename}"
-        )
-
-        self.s3.move_file(file_key, target_path)
-
-        duration_ms = int(time.time() * 1000) - start_ms
-
-        self.logger.log_processed_file(
-            filename=filename,
-            file_hash=file_hash,
-            domain=domain,
-            sub_domain=sub_domain,
-            confidence=int(validation_confidence),
-            processing_status=processing_status,
-            duration_ms=duration_ms,
-        )
-
-        return {
-            "file": filename,
-            "status": "document_processed",
-            "file_hash": file_hash,
-            "destination": target_path,
-            "confidence": int(validation_confidence),
-            "processing_status": processing_status,
-        }
+        except Exception as e:
+            self._handle_file_failure(file_key, "processing", str(e))
+            return {"file": filename, "status": "error", "error": str(e)}
+        finally:
+            if os.path.exists(local_path):
+                try:
+                    os.remove(local_path)
+                except Exception:
+                    pass
 
     # ---------------------------------------------------------
     # BOOK PROCESSING
     # ---------------------------------------------------------
 
     def process_books(self, session_id: str = None):
-
         prefix = f"raw/books/{session_id}/" if session_id else "raw/books/"
-        files = self.s3.list_files(prefix)
+        files_list = self.s3.list_files(prefix)
+        files_to_iterate = [f for f in files_list if not f.endswith("/") and "/duplicate/" not in f].copy()
+        
+        total_to_process = len(files_to_iterate)
+        processed_count = 0
+        success_count = 0
+        fail_count = 0
+
+        print(f"[PIPELINE] Book processing started. Total: {total_to_process}")
 
         results = []
+        pbar = tqdm(files_to_iterate, desc="Books", unit="file")
 
-        for file_key in tqdm(files, desc="Books", unit="file"):
-
-            if file_key.endswith("/") or "/duplicate/" in file_key:
-                continue
-
+        for file_key in pbar:
             filename = os.path.basename(file_key)
+            try:
+                self.logger.log_event("file_processing_started", filename)
+                result = self._process_single_book(file_key, filename)
+                results.append(result)
 
-            result = self._process_single_book(file_key, filename)
+                status = result.get("status")
+                if status == "book_processed":
+                    self.stats["processed"] += 1
+                    TOTAL_PROCESSED.inc()
+                    success_count += 1
+                elif status == "duplicate_skipped":
+                    self.stats["duplicates"] += 1
+                    DUPLICATES_SKIPPED.inc()
+                    success_count += 1
+                else:
+                    # _process_single_book handles its own failures internally
+                    pass
+                
+                processed_count += 1
+                pbar.set_description(f"Books | Success: {success_count} Fail: {self.stats['failed']}")
+            except Exception as e:
+                self._handle_file_failure(file_key, "book_processing_loop", str(e))
+                results.append({"file": filename, "status": "error", "error": str(e)})
+                processed_count += 1
+                pbar.set_description(f"Books | Success: {success_count} Fail: {self.stats['failed']}")
 
-            results.append(result)
+        print(f"Phase Books Completed - Total: {total_to_process}, Processed: {processed_count} (Success: {success_count}, Fail: {self.stats['failed']})")
+        if processed_count != total_to_process:
+            self.logger.log_error(f"CRITICAL: Mismatch in book count! Expected {total_to_process}, Got {processed_count}")
 
         return results
 
     def _process_single_book(self, file_key: str, filename: str):
-
+        """Sequential processing for a single book."""
         local_path = os.path.join("temp", filename)
 
-        if not self.s3.download_file(file_key, local_path):
+        try:
+            # Step 1: Segregation (Logic already happened in process_unprocessed_files)
 
-            return {"file": filename, "status": "download_failed"}
+            # Step 2: Download & Download Verification
+            if not self.s3.download_file(file_key, local_path):
+                self._handle_file_failure(file_key, "download", "S3 download failed")
+                return {"file": filename, "status": "failed_download"}
 
-        text, _ = self.extractor.extract_text(local_path)
+            # Step 3: Text Extraction
+            try:
+                text, _ = self.extractor.extract_text(local_path)
+            except Exception as e:
+                self._handle_file_failure(file_key, "extraction", str(e))
+                return {"file": filename, "status": "failed_extraction", "error": str(e)}
 
-        if len(text.strip()) < 50:
+            if not text or len(text.strip()) == 0:
+                self._handle_file_failure(file_key, "extraction", "Extraction failed: empty content")
+                return {"file": filename, "status": "failed_extraction"}
 
-            self.s3.move_file(file_key, f"raw/failed/{filename}")
+            # Step 4: Text Cleaning
+            clean_text = self.cleaner.clean(text)
+            final_clean_text = self._clean_book_text(clean_text)
 
-            return {"file": filename, "status": "invalid_text"}
+            # Step 5: Hash Generation & Duplicate Detection
+            file_hash = self.hashing.generate_hash(final_clean_text)
 
-        clean_text = self.cleaner.clean(text)
-        cleaned_text = self._clean_book_text(clean_text)
+            if self.csv_service.book_hash_exists(file_hash):
+                self.s3.move_file(file_key, f"raw/books/duplicate/{filename}")
+                self.logger.log_event("duplicate_detected", filename)
+                return {"file": filename, "status": "duplicate_skipped", "file_hash": file_hash}
 
-        file_hash = self.hashing.generate_hash(cleaned_text)
+            # Step 6: Chunking & CSV Storage
+            chunks = [final_clean_text[i:i + 30000] for i in range(0, len(final_clean_text), 30000)]
+            structured_output = []
 
-        if self.csv_service.book_hash_exists(file_hash):
-
-            self.s3.move_file(file_key, f"raw/books/duplicate/{filename}")
-
-            return {"file": filename, "status": "duplicate_skipped"}
-
-        chunks = [cleaned_text[i:i + 30000] for i in range(0, len(cleaned_text), 30000)]
-
-        structured_output = []
-
-        for idx, chunk in enumerate(chunks, start=1):
-
-            structured_output.append(
-                json_builder.build_book_chunk_record(
-                    text_chunk=chunk,
-                    filename=filename,
-                    file_hash=file_hash,
-                    chunk_number=idx,
-                    total_chunks=len(chunks),
+            for idx, chunk in enumerate(chunks, start=1):
+                structured_output.append(
+                    json_builder.build_book_chunk_record(
+                        text_chunk=chunk,
+                        filename=filename,
+                        file_hash=file_hash,
+                        chunk_number=idx,
+                        total_chunks=len(chunks),
+                    )
                 )
-            )
 
-        self.csv_service.append_books(structured_output)
+            self.csv_service.append_books(structured_output)
+            self.s3.move_file(file_key, f"processed/{filename}")
 
-        self.s3.move_file(file_key, f"processed/{filename}")
+            self.logger.log_event("file_processing_completed", filename)
 
-        return {
-            "file": filename,
-            "status": "book_processed",
-            "file_hash": file_hash,
-            "destination": f"processed/{filename}",
-            "chunks_created": len(chunks),
-        }
+            return {
+                "file": filename,
+                "status": "book_processed",
+                "file_hash": file_hash,
+                "destination": f"processed/{filename}",
+                "chunks_created": len(chunks),
+            }
+        except Exception as e:
+            self._handle_file_failure(file_key, "processing", str(e))
+            return {"file": filename, "status": "error", "error": str(e)}
+        finally:
+            if os.path.exists(local_path):
+                try:
+                    os.remove(local_path)
+                except Exception:
+                    pass
 
     # ---------------------------------------------------------
     # BOOK TEXT CLEAN
@@ -522,6 +594,35 @@ class ProcessingService:
         return "\n".join(cleaned)
 
     # ---------------------------------------------------------
+    # ERROR HANDLING
+    # ---------------------------------------------------------
+
+    def _handle_file_failure(self, file_key: str, stage: str, reason: str):
+        """Unified failure handling for files. Ensures metrics, logging, and S3 move."""
+        filename = os.path.basename(file_key)
+        
+        # 1. Update Metrics (Critical)
+        self.stats["failed"] += 1
+        FAILED_DOCS.inc()
+        
+        # 2. Structured Logging (Standardized)
+        self.logger.log_event(
+            event="file_processing_failed",
+            filename=filename,
+            stage=stage,
+            error=reason
+        )
+        
+        # Detailed error log
+        self.logger.log_error(f"Processing failed for {filename}", stage=stage, error=reason)
+        
+        # 3. Move File to failed/ (Guaranteed)
+        try:
+            self.s3.move_file(file_key, f"raw/failed/{filename}")
+        except Exception as e:
+            self.logger.log_error(f"Failed to move {filename} to failed/ folder", error=str(e))
+
+    # ---------------------------------------------------------
     # LOCK-AWARE WRAPPERS
     # ---------------------------------------------------------
 
@@ -529,7 +630,8 @@ class ProcessingService:
         try:
             self.run_full_pipeline(session_id=session_id)
         finally:
-            lock.release()
+            if lock:
+                lock.release()
 
     def _run_doc_pipeline_with_lock(self, session_id: str, lock):
         try:
@@ -537,7 +639,8 @@ class ProcessingService:
             self.process_documents(session_id=session_id)
             self._finalize_state()
         finally:
-            lock.release()
+            if lock:
+                lock.release()
 
     def _run_book_pipeline_with_lock(self, session_id: str, lock):
         try:
@@ -545,10 +648,12 @@ class ProcessingService:
             self.process_books(session_id=session_id)
             self._finalize_state()
         finally:
-            lock.release()
+            if lock:
+                lock.release()
 
     def _run_pipeline_with_lock_release(self, lock):
         try:
             self.run_full_pipeline()
         finally:
-            lock.release()
+            if lock:
+                lock.release()

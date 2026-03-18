@@ -32,7 +32,7 @@ def start_processing(
     # Acquire lock to prevent concurrent runs
     lock = LockService(lock_path="processing.lock")
     if not lock.acquire_non_blocking():
-        return JSONResponse(status_code=409, content={"status": "error", "message": "Processing already running"})
+        return JSONResponse(status_code=409, content={"status": "busy", "message": "Another processing job is already running. Please wait until it completes."})
 
     background_tasks.add_task(processor._run_pipeline_with_lock_release, lock)
     return {"status": "started", "message": "Processing job initiated."}
@@ -44,7 +44,12 @@ def process_documents_only(
     processor: ProcessingService = Depends(get_processing_service),
 ):
     """Manually trigger document pipeline only."""
-    background_tasks.add_task(processor.process_documents)
+    # Acquire lock to prevent concurrent runs
+    lock = LockService(lock_path="processing.lock")
+    if not lock.acquire_non_blocking():
+        return JSONResponse(status_code=409, content={"status": "busy", "message": "Another processing job is already running. Please wait until it completes."})
+
+    background_tasks.add_task(processor._run_doc_pipeline_with_lock, None, lock)
     return {"status": "started", "message": "Document processing initiated."}
 
 
@@ -54,7 +59,12 @@ def process_books_only(
     processor: ProcessingService = Depends(get_processing_service),
 ):
     """Manually trigger book pipeline only."""
-    background_tasks.add_task(processor.process_books)
+    # Acquire lock to prevent concurrent runs
+    lock = LockService(lock_path="processing.lock")
+    if not lock.acquire_non_blocking():
+        return JSONResponse(status_code=409, content={"status": "busy", "message": "Another processing job is already running. Please wait until it completes."})
+
+    background_tasks.add_task(processor._run_book_pipeline_with_lock, None, lock)
     return {"status": "started", "message": "Book processing initiated."}
 
 
@@ -109,7 +119,7 @@ async def upload_file(
     # Acquire lock to prevent concurrent runs and state interference
     lock = LockService(lock_path="processing.lock")
     if not lock.acquire_non_blocking():
-        return JSONResponse(status_code=409, content={"status": "error", "message": "Processing already running. Please wait for current job to finish."})
+        return JSONResponse(status_code=409, content={"status": "busy", "message": "Another processing job is already running. Please wait until it completes."})
 
     import time
     session_id = f"sess_{int(time.time())}"

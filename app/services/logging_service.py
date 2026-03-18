@@ -7,6 +7,7 @@ Each log entry captures full processing metadata including timings, errors, and 
 
 import json
 import os
+import logging
 from datetime import datetime
 from typing import Optional, Dict, Any
 
@@ -17,6 +18,15 @@ class LoggingService:
     def __init__(self, log_file: str = "logs/processing.log"):
         self.log_file = log_file
         os.makedirs(os.path.dirname(log_file), exist_ok=True)
+        
+        # Initialize standard logger for log_error support
+        self.logger = logging.getLogger("pipeline")
+        if not self.logger.handlers:
+            handler = logging.FileHandler(log_file)
+            formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+            handler.setFormatter(formatter)
+            self.logger.addHandler(handler)
+            self.logger.setLevel(logging.INFO)
 
     def log_processed_file(
         self,
@@ -84,3 +94,36 @@ class LoggingService:
                 f.write(json.dumps(entry) + "\n")
         except Exception as e:
             print(f"Logging error for {filename}: {e}")
+    def log_event(self, event: str, filename: str, stage: Optional[str] = None, error: Optional[str] = None):
+        """Log a structured processing event."""
+        entry = {
+            "event": event,
+            "file": filename,
+            "timestamp": datetime.utcnow().isoformat() + "Z",
+        }
+        if stage:
+            entry["stage"] = stage
+        if error:
+            entry["error"] = error
+
+        try:
+            with open(self.log_file, "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry) + "\n")
+        except Exception:
+            pass
+    def log_error(self, message, **kwargs):
+        """Log an error message with additional context."""
+        self.logger.error(message, extra=kwargs)
+        
+        # Also log to our JSON-lines format for consistency if it's a structural error
+        entry = {
+            "level": "ERROR",
+            "message": message,
+            "timestamp": datetime.utcnow().isoformat() + "Z",
+        }
+        entry.update(kwargs)
+        try:
+            with open(self.log_file, "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry) + "\n")
+        except Exception:
+            pass
