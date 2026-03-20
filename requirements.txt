@@ -20,6 +20,7 @@ pydantic-settings==2.1.0
 filelock==3.12.4
 requests==2.31.0
 python-magic==0.4.27
+tiktoken==0.5.2
 
 # Testing & Development
 pytest==7.4.0

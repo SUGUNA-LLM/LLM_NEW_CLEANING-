@@ -127,3 +127,27 @@ class LoggingService:
                 f.write(json.dumps(entry) + "\n")
         except Exception:
             pass
+
+    def info(self, message: str):
+        """Standard info log."""
+        self.logger.info(message)
+        self._log_json(level="INFO", message=message)
+
+    def warning(self, message: str):
+        """Standard warning log."""
+        self.logger.warning(message)
+        self._log_json(level="WARNING", message=message)
+
+    def _log_json(self, level: str, message: str, **kwargs):
+        """Internal helper for JSON lines logging."""
+        entry = {
+            "level": level,
+            "message": message,
+            "timestamp": datetime.utcnow().isoformat() + "Z",
+        }
+        entry.update(kwargs)
+        try:
+            with open(self.log_file, "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry) + "\n")
+        except Exception:
+            pass

@@ -113,18 +113,28 @@ class ClassificationService:
     # MAIN CLASSIFICATION (UPDATED SAFELY)
     # ==========================================================
 
-    def classify_document(self,text:str,filename:str="")->dict:
+    def classify_document(self, text: str, filename: str = "", force_type: str = None) -> dict:
+        """
+        Classify document and handle forced classification for Legal Books.
+        """
+        if force_type == "book":
+            return {
+                "domain": "LEGAL",
+                "sub_domain": "BOOK",
+                "confidence": 100,
+                "forced": True
+            }
 
-        rule_domain = self._rule_based_domain(text,filename)
-        rule_sub = self._rule_based_sub_domain(text,filename)
+        rule_domain = self._rule_based_domain(text, filename)
+        rule_sub = self._rule_based_sub_domain(text, filename)
 
-        llm_result = self._llm_classification(text,filename)
+        llm_result = self._llm_classification(text, filename)
 
         llm_domain = llm_result["domain"]
         llm_sub = llm_result["sub_domain"]
         llm_confidence = llm_result["confidence"]
 
-        # DOMAIN logic (unchanged)
+        # DOMAIN logic (LLM boost)
         if llm_confidence >= 50:
             final_domain = llm_domain
         elif rule_domain != "OTHER":
@@ -133,7 +143,7 @@ class ClassificationService:
             final_domain = llm_domain
 
         # SUBDOMAIN logic (LLM → RULE → FILENAME)
-        if llm_sub not in ("OTHER","other","",None):
+        if llm_sub not in ("OTHER", "other", "", None):
             final_sub = llm_sub
         elif rule_sub != "OTHER":
             final_sub = rule_sub
@@ -142,14 +152,14 @@ class ClassificationService:
 
         # confidence boost
         if llm_confidence < 50 and rule_domain != "OTHER" and final_domain == rule_domain:
-            final_confidence = max(llm_confidence,70)
+            final_confidence = max(llm_confidence, 70)
         else:
             final_confidence = llm_confidence
 
         return {
-            "domain":final_domain,
-            "sub_domain":final_sub,
-            "confidence":final_confidence
+            "domain": final_domain,
+            "sub_domain": final_sub,
+            "confidence": final_confidence
         }
 
     # ==========================================================

@@ -1,4 +1,5 @@
 import os
+import re
 import time
 from datetime import datetime
 from enum import Enum
@@ -19,6 +20,7 @@ from app.services.validation_service import ValidationService
 from app.services.logging_service import LoggingService
 from app.services.lock_service import LockService
 from app.services import json_builder
+import tiktoken
 from app.config import settings
 
 from app.metrics import (
@@ -162,7 +164,7 @@ class ProcessingService:
                     pbar.set_description(f"Triage | Success: {success_count} Fail: {self.stats['failed']}")
                     continue
 
-                if self._is_book(text, page_count):
+                if self._is_book(text, page_count, filename):
                     dest_key = f"raw/books/{session_id}/{filename}" if session_id else f"raw/books/{filename}"
                     self.s3.move_file(file_key, dest_key)
                     results.append({"file": filename, "status": "moved_to_books"})
@@ -197,14 +199,41 @@ class ProcessingService:
 
         return results
 
-    def _is_book(self, text: str, page_count: int) -> bool:
+    def _is_book(self, text: str, page_count: int, filename: str = "") -> bool:
+        """
+        Improved book detection logic using scoring.
+        - Table of Contents: +2
+        - Chapter titles: +2
+        - Section headings: +1
+        - Average page length > threshold: +1
+        """
+        lowered_text = text.lower()
+        lowered_filename = filename.lower()
+        
+        book_score = 0
+        
+        # 1. Table of Contents
+        if "table of contents" in lowered_text or "index" in lowered_text:
+            book_score += 2
+            
+        # 2. Chapter titles
+        if re.search(r"chapter\s+\d+", lowered_text) or re.search(r"chapter\s+[ivxldcm]+", lowered_text):
+            book_score += 2
+            
+        # 3. Section headings
+        if re.search(r"section\s+\d+", lowered_text):
+            book_score += 1
+            
+        # 4. Page count / length threshold
+        if page_count >= 50 or len(text) > 50000:
+            book_score += 1
+            
+        # 5. Filename hints
+        if "book" in lowered_filename or "vol" in lowered_filename:
+            book_score += 2
 
-        lowered = text.lower()
-        indicators = ["chapter", "table of contents", "index", "isbn", "edition", "preface"]
-
-        found = sum(kw in lowered for kw in indicators)
-
-        return (page_count >= 100 or len(text) >= 20000) and found >= 2
+        self.logger.info(f"Book detection score: {book_score} for {filename}")
+        return book_score >= 2
 
     # ---------------------------------------------------------
     # FULL PIPELINE
@@ -330,6 +359,7 @@ class ProcessingService:
 
         try:
             # Step 1: Segregation (Logic already happened in process_unprocessed_files)
+            is_legal_book = "raw/books/" in file_key or "/books/" in file_key
             
             # Step 2: Download & Download Verification
             if not self.s3.download_file(file_key, local_path):
@@ -355,7 +385,8 @@ class ProcessingService:
             classification_text = normalized_output["normalized_for_classification"]
 
             # Step 6: Classification (Domain + Subdomain)
-            classification = self.classifier.classify_document(classification_text, filename)
+            force_type = "book" if is_legal_book else None
+            classification = self.classifier.classify_document(classification_text, filename, force_type=force_type)
             domain = classification.get("domain", "OTHER").lower()
             sub_domain = classification.get("sub_domain", "OTHER").lower()
             classification_confidence = float(classification.get("confidence", 0))
@@ -372,9 +403,13 @@ class ProcessingService:
                 domain, sub_domain, classification_confidence, clean_text
             )
 
-            # Step 8: PII Redaction
-            pii_result = self.pii_service.redact(clean_text)
-            final_clean_text = pii_result["clean_text"]
+            # Step 8: PII Redaction (SKIP for Legal Books)
+            if is_legal_book:
+                self.logger.info("Processing as BOOK (forced) - Skipping PII redaction")
+                final_clean_text = clean_text
+            else:
+                pii_result = self.pii_service.redact(clean_text)
+                final_clean_text = pii_result["clean_text"]
 
             # Step 9: Hash Generation & Duplicate Detection (Early + Final)
             # Generate hash from cleaned content if needed
@@ -403,7 +438,7 @@ class ProcessingService:
                 classification_confidence=int(classification_confidence),
                 validation_adjusted_confidence=int(validation_confidence),
                 processing_status=processing_status,
-                entities_removed=len(pii_result["redaction_log"]),
+                entities_removed=0 if is_legal_book else len(pii_result["redaction_log"]),
             )
 
             record = json_builder.build_document_csv_record(structured_json)
@@ -537,8 +572,27 @@ class ProcessingService:
                 self.logger.log_event("duplicate_detected", filename)
                 return {"file": filename, "status": "duplicate_skipped", "file_hash": file_hash}
 
-            # Step 6: Chunking & CSV Storage
-            chunks = [final_clean_text[i:i + 30000] for i in range(0, len(final_clean_text), 30000)]
+            # Step 6: Chunking & CSV Storage (Token-based 1200/150)
+            chunk_size = 1200
+            overlap = 150
+            self.logger.info(f"Chunking with size={chunk_size}, overlap={overlap}")
+            
+            try:
+                enc = tiktoken.get_encoding("cl100k_base")
+                tokens = enc.encode(final_clean_text)
+                
+                chunks_tokens = []
+                for i in range(0, len(tokens), chunk_size - overlap):
+                    chunk = tokens[i : i + chunk_size]
+                    chunks_tokens.append(enc.decode(chunk))
+                    if i + chunk_size >= len(tokens):
+                        break
+                
+                chunks = chunks_tokens
+            except Exception as e:
+                self.logger.warning(f"Tiktoken failed, falling back to character chunking: {e}")
+                chunks = [final_clean_text[i:i + 30000] for i in range(0, len(final_clean_text), 30000)]
+
             structured_output = []
 
             for idx, chunk in enumerate(chunks, start=1):
@@ -614,6 +668,7 @@ class ProcessingService:
         )
         
         # Detailed error log
+        self.logger.warning(f"File moved to failed folder")
         self.logger.log_error(f"Processing failed for {filename}", stage=stage, error=reason)
         
         # 3. Move File to failed/ (Guaranteed)
