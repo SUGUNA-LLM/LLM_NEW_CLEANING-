@@ -303,6 +303,48 @@
     </div>
 
     <script>
+        const dropZone = document.getElementById('drop-zone');
+        const fileInput = document.getElementById('file-input');
+
+        // Drag & Drop Listeners
+        if (dropZone) {
+            dropZone.addEventListener('dragover', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                dropZone.style.borderColor = 'var(--primary)';
+                dropZone.style.background = 'rgba(99, 102, 241, 0.05)';
+            });
+
+            dropZone.addEventListener('dragleave', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                dropZone.style.borderColor = 'var(--glass-border)';
+                dropZone.style.background = 'transparent';
+            });
+
+            dropZone.addEventListener('drop', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                dropZone.style.borderColor = 'var(--glass-border)';
+                dropZone.style.background = 'transparent';
+
+                const files = Array.from(e.dataTransfer.files);
+                if (files.length > 0) {
+                    addDroppedFiles(files);
+                }
+            });
+        }
+
+        function addDroppedFiles(files) {
+            files.forEach(file => {
+                if (!selectedFiles.some(f => f.name === file.name && f.size === file.size)) {
+                    selectedFiles.push(file);
+                }
+            });
+            renderFileList();
+            updateSubmitButton();
+        }
+
         let selectedFiles = [];
         
         // Reset file list when page loads (for returning from progress page)
