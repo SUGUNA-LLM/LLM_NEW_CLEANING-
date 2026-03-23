@@ -20,4 +20,11 @@ class Settings:
     # Minimum text length for successful extraction
     MIN_TEXT_EXTRACTED: int = int(os.getenv("MIN_TEXT_EXTRACTED", 50))
 
+    # Pipeline Enhancements
+    MAX_FILE_SIZE: int = 500 * 1024 * 1024  # 500MB
+    CHUNK_SIZE: int = 1200
+    CHUNK_OVERLAP: int = 150
+    MAX_RETRIES: int = 3
+    PROCESSING_TIMEOUT: int = 120  # seconds
+
 settings = Settings()

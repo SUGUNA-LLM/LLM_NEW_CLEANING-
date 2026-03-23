@@ -53,85 +53,84 @@ class ExtractionService:
         return ext.strip(".")
 
     def extract_text(self, file_path: str):
-        """Main entry point for text extraction with robust fallback logic."""
-        file_type = self.detect_file_type(file_path)
+        """Main entry point for text extraction with robust fallback logic and retries."""
         filename = os.path.basename(file_path)
         
-        print(f"[EXTRACTION] Processing {filename} as type: {file_type}")
-        
-        text, page_count = "", 0
-        method_used = "standard"
-
-        try:
-            # 1. Primary Extraction Phase
-            if file_type == "pdf":
-                text, page_count = self._extract_pdf(file_path)
-                method_used = "pdf_plumber/pypdf"
-            elif file_type == "docx":
-                text, page_count = self._extract_docx(file_path)
-                method_used = "python-docx"
-            elif file_type == "doc":
-                text, page_count = self._extract_doc(file_path)
-                method_used = "textract/conversion"
-            elif file_type in ["xls", "xlsx"]:
-                text, page_count = self._extract_excel(file_path)
-                method_used = "pandas"
-            elif file_type == "csv":
-                text, page_count = self._extract_csv(file_path)
-                method_used = "pandas"
-            elif file_type == "json":
-                text, page_count = self._extract_json(file_path)
-                method_used = "json_parse"
-            elif file_type == "xml":
-                text, page_count = self._extract_xml(file_path)
-                method_used = "xml_parse"
-            elif file_type == "image":
-                text = self._extract_image(file_path)
-                page_count = 1
-                method_used = "pytesseract_ocr"
-            elif file_type == "txt":
-                text = self._extract_txt(file_path)
-                page_count = 1
-                method_used = "direct_read"
-            else:
-                # Fallback for unknown types - try reading as text
-                text = self._extract_txt(file_path)
-                page_count = 1
-                method_used = "fallback_direct_read"
-
-            # 2. Fallback / Low-Text Phase
-            # If still empty after primary attempt, we try more aggressive fallbacks if available
-            if not text or len(text.strip()) == 0:
-                print(f"[WARNING] Empty extraction for {filename}. Triggering fallback...")
+        for attempt in range(1, settings.MAX_RETRIES + 1):
+            try:
+                file_type = self.detect_file_type(file_path)
+                print(f"[EXTRACTION] Processing {filename} as type: {file_type} (Attempt {attempt})")
                 
+                text, page_count = "", 0
+                method_used = "standard"
+
+                # 1. Primary Extraction Phase
                 if file_type == "pdf":
-                    # Force OCR for PDF
-                    text = self._extract_pdf_ocr(file_path)
-                    page_count = page_count or 1
-                    method_used = "pdf_ocr_full"
+                    text, page_count = self._extract_pdf(file_path)
+                    method_used = "pdf_plumber/pypdf"
+                elif file_type == "docx":
+                    text, page_count = self._extract_docx(file_path)
+                    method_used = "python-docx"
                 elif file_type == "doc":
-                    # Try conversion if textract failed or was empty
-                    text = self._extract_doc_via_conversion(file_path)
+                    text, page_count = self._extract_doc(file_path)
+                    method_used = "textract/conversion"
+                elif file_type in ["xls", "xlsx"]:
+                    text, page_count = self._extract_excel(file_path)
+                    method_used = "pandas"
+                elif file_type == "csv":
+                    text, page_count = self._extract_csv(file_path)
+                    method_used = "pandas"
+                elif file_type == "json":
+                    text, page_count = self._extract_json(file_path)
+                    method_used = "json_parse"
+                elif file_type == "xml":
+                    text, page_count = self._extract_xml(file_path)
+                    method_used = "xml_parse"
+                elif file_type == "image":
+                    text = self._extract_image(file_path)
                     page_count = 1
-                    method_used = "doc_conversion_soffice"
+                    method_used = "pytesseract_ocr"
+                elif file_type == "txt":
+                    text = self._extract_txt(file_path)
+                    page_count = 1
+                    method_used = "direct_read"
+                else:
+                    # Fallback for unknown types - try reading as text
+                    text = self._extract_txt(file_path)
+                    page_count = 1
+                    method_used = "fallback_direct_read"
 
-            # 3. Validation - Raise if empty
-            if not text or len(text.strip()) == 0:
-                print(f"[EXTRACTION FAILED] {filename} | Method: {method_used} | Reason: empty content")
-                raise Exception("Extraction failed: empty content")
+                # 2. Fallback / Low-Text Phase
+                if not text or len(text.strip()) == 0:
+                    print(f"[WARNING] Empty extraction for {filename}. Triggering fallback...")
+                    
+                    if file_type == "pdf":
+                        text = self._extract_pdf_ocr(file_path)
+                        page_count = page_count or 1
+                        method_used = "pdf_ocr_full"
+                    elif file_type == "doc":
+                        text = self._extract_doc_via_conversion(file_path)
+                        page_count = 1
+                        method_used = "doc_conversion_soffice"
 
-            # 3. Post-processing
-            if text:
-                text = self._normalize_encoding(text)
-                text = unicodedata.normalize("NFKC", text)
+                # 3. Validation - Raise if empty
+                if not text or len(text.strip()) == 0:
+                    print(f"[EXTRACTION FAILED] {filename} | Method: {method_used} | Reason: empty content")
+                    raise Exception("Extraction failed: empty content")
 
-            print(f"[EXTRACTION SUCCESS] {filename} | Length: {len(text)} | Method: {method_used}")
-            return text, page_count
+                # 3. Post-processing
+                if text:
+                    text = self._normalize_encoding(text)
+                    text = unicodedata.normalize("NFKC", text)
 
-        except Exception as e:
-            # Rethrow to let ProcessingService handle it
-            print(f"[EXTRACTION ERROR] {filename}: {str(e)}")
-            raise e
+                print(f"[EXTRACTION SUCCESS] {filename} | Length: {len(text)} | Method: {method_used}")
+                return text, page_count
+
+            except Exception as e:
+                print(f"[EXTRACTION ERROR] {filename} (Attempt {attempt}): {str(e)}")
+                if attempt == settings.MAX_RETRIES:
+                    raise e
+                time.sleep(2 ** (attempt - 1))
 
     # ---------------------------------------------------------
     # PDF Extraction with OCR fallback

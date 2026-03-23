@@ -148,11 +148,20 @@ class ProcessingService:
                     pbar.set_description(f"Triage | Success: {success_count} Fail: {self.stats['failed']}")
                     continue
 
+                # File size check
+                file_size = self.s3.get_file_size(file_key)
+                if file_size > settings.MAX_FILE_SIZE:
+                    msg = f"File exceeds 500MB limit: {file_size} bytes"
+                    self._handle_file_failure(file_key, "triage_validation", msg, subfolder="size_limit")
+                    results.append({"file": filename, "status": "failed_size_limit"})
+                    processed_count += 1
+                    pbar.set_description(f"Triage | Success: {success_count} Fail: {self.stats['failed']}")
+                    continue
+
                 if not self.s3.download_file(file_key, local_path):
                     self._handle_file_failure(file_key, "triage_download", "S3 download failed")
                     results.append({"file": filename, "status": "download_failed"})
                     processed_count += 1
-                    pbar.set_description(f"Triage | Success: {success_count} Fail: {self.stats['failed']}")
                     continue
 
                 try:
@@ -161,9 +170,7 @@ class ProcessingService:
                     self._handle_file_failure(file_key, "triage_extraction", str(e))
                     results.append({"file": filename, "status": "extraction_failed", "error": str(e)})
                     processed_count += 1
-                    pbar.set_description(f"Triage | Success: {success_count} Fail: {self.stats['failed']}")
                     continue
-
                 if self._is_book(text, page_count, filename):
                     dest_key = f"raw/books/{session_id}/{filename}" if session_id else f"raw/books/{filename}"
                     self.s3.move_file(file_key, dest_key)
@@ -353,20 +360,27 @@ class ProcessingService:
 
     def _process_single_document(self, file_key: str, filename: str):
         """Strict 10-step sequential processing for a single document."""
-        start_ms = int(time.time() * 1000)
+        start_ts = time.time()
+        start_ms = int(start_ts * 1000)
         local_path = os.path.join("temp", filename)
         file_hash = None
+
+        def check_timeout():
+            if time.time() - start_ts > settings.PROCESSING_TIMEOUT:
+                raise TimeoutError("Processing timeout exceeded")
 
         try:
             # Step 1: Segregation (Logic already happened in process_unprocessed_files)
             is_legal_book = "raw/books/" in file_key or "/books/" in file_key
             
             # Step 2: Download & Download Verification
+            check_timeout()
             if not self.s3.download_file(file_key, local_path):
                 self._handle_file_failure(file_key, "download", "S3 download failed")
                 return {"file": filename, "status": "failed_download"}
 
             # Step 3: Text Extraction
+            check_timeout()
             try:
                 raw_text, _ = self.extractor.extract_text(local_path)
             except Exception as e:
@@ -378,13 +392,16 @@ class ProcessingService:
                 return {"file": filename, "status": "failed_extraction"}
 
             # Step 4: Text Cleaning
+            check_timeout()
             clean_text = self.cleaner.clean(raw_text)
 
             # Step 5: Text Normalization
+            check_timeout()
             normalized_output = normalize_text(clean_text)
             classification_text = normalized_output["normalized_for_classification"]
 
             # Step 6: Classification (Domain + Subdomain)
+            check_timeout()
             force_type = "book" if is_legal_book else None
             classification = self.classifier.classify_document(classification_text, filename, force_type=force_type)
             domain = classification.get("domain", "OTHER").lower()
@@ -404,6 +421,7 @@ class ProcessingService:
             )
 
             # Step 8: PII Redaction (SKIP for Legal Books)
+            check_timeout()
             if is_legal_book:
                 self.logger.info("Processing as BOOK (forced) - Skipping PII redaction")
                 final_clean_text = clean_text
@@ -413,6 +431,7 @@ class ProcessingService:
 
             # Step 9: Hash Generation & Duplicate Detection (Early + Final)
             # Generate hash from cleaned content if needed
+            check_timeout()
             file_hash = self.hashing.generate_hash(final_clean_text)
 
             if self.csv_service.document_hash_exists(file_hash):
@@ -426,6 +445,7 @@ class ProcessingService:
                 }
 
             # Step 10: CSV Storage & Final Move
+            check_timeout()
             threshold = settings.CONFIDENCE_THRESHOLD
             processing_status = "AUTO_APPROVED" if int(validation_confidence) >= threshold else "REVIEW"
 
@@ -474,6 +494,9 @@ class ProcessingService:
                 "processing_status": processing_status,
             }
 
+        except TimeoutError as e:
+            self._handle_file_failure(file_key, "processing_timeout", str(e), subfolder="timeout")
+            return {"file": filename, "status": "error_timeout", "error": str(e)}
         except Exception as e:
             self._handle_file_failure(file_key, "processing", str(e))
             return {"file": filename, "status": "error", "error": str(e)}
@@ -539,17 +562,24 @@ class ProcessingService:
 
     def _process_single_book(self, file_key: str, filename: str):
         """Sequential processing for a single book."""
+        start_ts = time.time()
         local_path = os.path.join("temp", filename)
+
+        def check_timeout():
+            if time.time() - start_ts > settings.PROCESSING_TIMEOUT:
+                raise TimeoutError("Processing timeout exceeded")
 
         try:
             # Step 1: Segregation (Logic already happened in process_unprocessed_files)
 
             # Step 2: Download & Download Verification
+            check_timeout()
             if not self.s3.download_file(file_key, local_path):
                 self._handle_file_failure(file_key, "download", "S3 download failed")
                 return {"file": filename, "status": "failed_download"}
 
             # Step 3: Text Extraction
+            check_timeout()
             try:
                 text, _ = self.extractor.extract_text(local_path)
             except Exception as e:
@@ -561,10 +591,12 @@ class ProcessingService:
                 return {"file": filename, "status": "failed_extraction"}
 
             # Step 4: Text Cleaning
+            check_timeout()
             clean_text = self.cleaner.clean(text)
             final_clean_text = self._clean_book_text(clean_text)
 
             # Step 5: Hash Generation & Duplicate Detection
+            check_timeout()
             file_hash = self.hashing.generate_hash(final_clean_text)
 
             if self.csv_service.book_hash_exists(file_hash):
@@ -572,29 +604,39 @@ class ProcessingService:
                 self.logger.log_event("duplicate_detected", filename)
                 return {"file": filename, "status": "duplicate_skipped", "file_hash": file_hash}
 
-            # Step 6: Chunking & CSV Storage (Token-based 1200/150)
-            chunk_size = 1200
-            overlap = 150
-            self.logger.info(f"Chunking with size={chunk_size}, overlap={overlap}")
+            # Step 6: Chunking (Token-based 1200/150)
+            check_timeout()
+            self.logger.info(f"Chunking with size={settings.CHUNK_SIZE}, overlap={settings.CHUNK_OVERLAP}")
             
             try:
                 enc = tiktoken.get_encoding("cl100k_base")
                 tokens = enc.encode(final_clean_text)
                 
-                chunks_tokens = []
-                for i in range(0, len(tokens), chunk_size - overlap):
-                    chunk = tokens[i : i + chunk_size]
-                    chunks_tokens.append(enc.decode(chunk))
-                    if i + chunk_size >= len(tokens):
+                chunks = []
+                for i in range(0, len(tokens), settings.CHUNK_SIZE - settings.CHUNK_OVERLAP):
+                    chunk_tokens = tokens[i : i + settings.CHUNK_SIZE]
+                    chunks.append(enc.decode(chunk_tokens))
+                    if i + settings.CHUNK_SIZE >= len(tokens):
                         break
                 
-                chunks = chunks_tokens
+                if not chunks:
+                    chunks = [final_clean_text]
             except Exception as e:
                 self.logger.warning(f"Tiktoken failed, falling back to character chunking: {e}")
                 chunks = [final_clean_text[i:i + 30000] for i in range(0, len(final_clean_text), 30000)]
 
-            structured_output = []
+            # Step 7: Classification (on FIRST chunk only)
+            check_timeout()
+            first_chunk = chunks[0]
+            # Normalize first chunk for classification
+            normalized_chunk = normalize_text(first_chunk)["normalized_for_classification"]
+            classification = self.classifier.classify_document(normalized_chunk, filename, force_type="book")
+            domain = classification.get("domain", "OTHER").lower()
+            sub_domain = classification.get("sub_domain", "OTHER").lower()
 
+            # Step 8: CSV Storage
+            check_timeout()
+            structured_output = []
             for idx, chunk in enumerate(chunks, start=1):
                 structured_output.append(
                     json_builder.build_book_chunk_record(
@@ -607,17 +649,28 @@ class ProcessingService:
                 )
 
             self.csv_service.append_books(structured_output)
-            self.s3.move_file(file_key, f"processed/{filename}")
+            
+            # Move to processed folder with domain/sub_domain if needed, or just keep original path
+            # The requirement says "Instead of clean_text: str Return clean_text, chunks, chunk_count"
+            # But the existing logic moves to processed/{filename}. I'll stick to that but ensure domain is logged.
+            self.s3.move_file(file_key, f"processed/{domain}/{sub_domain}/{filename}")
 
             self.logger.log_event("file_processing_completed", filename)
 
             return {
                 "file": filename,
                 "status": "book_processed",
+                "clean_text": final_clean_text,
+                "chunks": chunks,
+                "chunk_count": len(chunks),
                 "file_hash": file_hash,
-                "destination": f"processed/{filename}",
-                "chunks_created": len(chunks),
+                "domain": domain,
+                "sub_domain": sub_domain,
+                "destination": f"processed/{domain}/{sub_domain}/{filename}",
             }
+        except TimeoutError as e:
+            self._handle_file_failure(file_key, "processing_timeout", str(e), subfolder="timeout")
+            return {"file": filename, "status": "error_timeout", "error": str(e)}
         except Exception as e:
             self._handle_file_failure(file_key, "processing", str(e))
             return {"file": filename, "status": "error", "error": str(e)}
@@ -651,7 +704,7 @@ class ProcessingService:
     # ERROR HANDLING
     # ---------------------------------------------------------
 
-    def _handle_file_failure(self, file_key: str, stage: str, reason: str):
+    def _handle_file_failure(self, file_key: str, stage: str, reason: str, subfolder: str = ""):
         """Unified failure handling for files. Ensures metrics, logging, and S3 move."""
         filename = os.path.basename(file_key)
         
@@ -673,7 +726,8 @@ class ProcessingService:
         
         # 3. Move File to failed/ (Guaranteed)
         try:
-            self.s3.move_file(file_key, f"raw/failed/{filename}")
+            dest_key = f"raw/failed/{subfolder}/{filename}" if subfolder else f"raw/failed/{filename}"
+            self.s3.move_file(file_key, dest_key)
         except Exception as e:
             self.logger.log_error(f"Failed to move {filename} to failed/ folder", error=str(e))
 

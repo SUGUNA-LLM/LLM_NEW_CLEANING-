@@ -17,48 +17,58 @@ class S3Service:
         self._max_retries = 3
         self._base_backoff = 1
 
+    def get_file_size(self, key: str) -> int:
+        """Get file size from S3 in bytes"""
+        for attempt in range(1, settings.MAX_RETRIES + 1):
+            try:
+                response = self.s3.head_object(Bucket=self.bucket, Key=key)
+                return response.get("ContentLength", 0)
+            except ClientError as e:
+                if attempt == settings.MAX_RETRIES:
+                    return 0
+                time.sleep(2 ** (attempt - 1))
+
     def list_files(self, prefix: str):
         """List all files under a given prefix"""
-        for attempt in range(1, self._max_retries + 1):
+        for attempt in range(1, settings.MAX_RETRIES + 1):
             try:
                 response = self.s3.list_objects_v2(Bucket=self.bucket, Prefix=prefix)
                 if "Contents" in response:
                     return [obj["Key"] for obj in response["Contents"]]
                 return []
             except ClientError as e:
-                if attempt == self._max_retries:
+                if attempt == settings.MAX_RETRIES:
                     return []
-                time.sleep(self._base_backoff * (2 ** (attempt - 1)))
+                time.sleep(2 ** (attempt - 1))
 
     def download_file(self, key: str, local_path: str):
         """Download file from S3"""
-        for attempt in range(1, self._max_retries + 1):
+        for attempt in range(1, settings.MAX_RETRIES + 1):
             try:
                 # ensure local directory exists
                 import os
-
                 os.makedirs(os.path.dirname(local_path) or ".", exist_ok=True)
                 self.s3.download_file(self.bucket, key, local_path)
                 return True
             except ClientError as e:
-                if attempt == self._max_retries:
+                if attempt == settings.MAX_RETRIES:
                     return False
-                time.sleep(self._base_backoff * (2 ** (attempt - 1)))
+                time.sleep(2 ** (attempt - 1))
 
     def upload_file(self, local_path: str, key: str):
         """Upload file to S3"""
-        for attempt in range(1, self._max_retries + 1):
+        for attempt in range(1, settings.MAX_RETRIES + 1):
             try:
                 self.s3.upload_file(local_path, self.bucket, key)
                 return True
             except ClientError as e:
-                if attempt == self._max_retries:
+                if attempt == settings.MAX_RETRIES:
                     return False
-                time.sleep(self._base_backoff * (2 ** (attempt - 1)))
+                time.sleep(2 ** (attempt - 1))
 
     def move_file(self, source_key: str, destination_key: str):
         """Move file inside S3"""
-        for attempt in range(1, self._max_retries + 1):
+        for attempt in range(1, settings.MAX_RETRIES + 1):
             try:
                 self.s3.copy_object(
                     Bucket=self.bucket,
@@ -68,6 +78,6 @@ class S3Service:
                 self.s3.delete_object(Bucket=self.bucket, Key=source_key)
                 return True
             except ClientError as e:
-                if attempt == self._max_retries:
+                if attempt == settings.MAX_RETRIES:
                     return False
-                time.sleep(self._base_backoff * (2 ** (attempt - 1)))
+                time.sleep(2 ** (attempt - 1))
