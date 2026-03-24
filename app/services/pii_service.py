@@ -1,6 +1,7 @@
 import re
 import spacy
 from typing import Dict, Any, List
+from app.config import settings
 
 
 class PIIService:
@@ -16,198 +17,216 @@ class PIIService:
 
     def __init__(self):
         try:
-            self.nlp = spacy.load("en_core_web_sm")
+            # Use transformer model for higher accuracy as requested
+            self.nlp = spacy.load("en_core_web_trf")
         except Exception:
-            # fallback to None; caller should handle missing model gracefully
-            self.nlp = None
+            # fallback to sm model if trf is not available; else None
+            try:
+                self.nlp = spacy.load("en_core_web_sm")
+            except Exception:
+                self.nlp = None
 
-        # -------- REGEX PATTERNS --------
-        # Patterns are ordered explicitly; the ``redact`` method will
-        # iterate according to ``self.patterns_order`` to honour the
-        # execution order defined in the requirements.
+        # -------- FIELD-BASED PATTERNS (NEW) --------
+        self.field_patterns = {
+            "name": r"(?i)(?:Name)\s*[:\-]\s*(.+)",
+            "address": r"(?i)(?:Address)\s*[:\-]\s*(.+?)(?:\n[A-Z][a-zA-Z ]+:|\n\n|\Z)",
+            "pan": r"(?i)(?:PAN)\s*[:\-]?\s*([A-Z]{5}[0-9]{4}[A-Z])",
+            "aadhaar": r"(?i)(?:Aadhaar)\s*[:\-]?\s*(\d{4}\s?\d{4}\s?\d{4})",
+            "gstin": r"(?i)(?:GSTIN)\s*[:\-]?\s*([0-9A-Z]{15})",
+            "phone": r"(?i)(?:Phone|Mobile)\s*[:\-]?\s*([6-9]\d{9})",
+            "email": r"(?i)(?:Email)\s*[:\-]?\s*([a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+)",
+        }
+
+        # -------- REGEX PATTERNS (LAYER 1 - HIGH PRECISION) --------
         self.patterns: Dict[str, str] = {
             "PAN": r"\b[A-Z]{5}[0-9]{4}[A-Z]\b",
-            # block Aadhaar-looking sequences; avoid matching inside phone numbers by
-            # rejecting a preceding '+' if present
-            "AADHAAR": r"(?<!\+)\b\d{4}\s?\d{4}\s?\d{4}\b",
-            "GSTIN": r"\b\d{2}[A-Z]{5}\d{4}[A-Z][A-Z\d]Z[A-Z\d]\b",
-            "IFSC": r"\b[A-Z]{4}0[A-Z0-9]{6}\b",
-            # account numbers 9–18 digits, not adjacent to letters
-            "ACCOUNT": r"(?<![A-Za-z])\b\d{9,18}\b(?![A-Za-z])",
-            # phone: optionally +91 prefix, ten digits starting 6-9
-            # use lookarounds instead of \b so '+' doesn't block matching
-            "PHONE": r"(?<!\w)(?:\+91[-\s]?)?[6-9]\d{9}(?!\w)",
-            "EMAIL": r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b",
-            "PINCODE": r"\b[1-9][0-9]{5}\b",
+            "AADHAAR": r"\b\d{4}\s?\d{4}\s?\d{4}\b",
+            "PHONE": r"\b[6-9]\d{9}\b",
+            "EMAIL": r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+",
+            "GSTIN": r"\d{2}[A-Z]{5}\d{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]",
+            "ACCOUNT_NO": r"\b\d{9,18}\b",
+            "IFSC": r"[A-Z]{4}0[A-Z0-9]{6}",
+            "CREDIT_CARD": r"\b\d{4}[- ]?\d{4}[- ]?\d{4}[- ]?\d{4}\b",
         }
 
-        # The order in which regex patterns should be applied
-        self.patterns_order: List[str] = [
-            "PAN",
-            "AADHAAR",
-            "GSTIN",
-            "IFSC",
-            "ACCOUNT",
-            "PHONE",
-            "EMAIL",
-            "PINCODE",
-        ]
+        # Mapping of internal types to user-facing placeholders
+        self.placeholders = {
+            "name": "(name)",
+            "address": "(address)",
+            "phone": "(phone)",
+            "email": "(email)",
+            "pan": "(pan)",
+            "aadhaar": "(aadhaar)",
+            "gstin": "(gstin)",
+            "account_number": "(account_number)",
+            "ifsc": "(ifsc)",
+            "credit_card": "(credit_card)",
+            # Mapping legacy/NER labels for compatibility
+            "NAME": "(name)",
+            "ADDRESS": "(address)",
+            "PHONE": "(phone)",
+            "EMAIL": "(email)",
+            "PAN": "(pan)",
+            "AADHAAR": "(aadhaar)",
+            "GSTIN": "(gstin)",
+            "ACCOUNT_NO": "(account_number)",
+            "IFSC": "(ifsc)",
+            "CREDIT_CARD": "(credit_card)",
+            "PERSON": "(name)",
+            "ORG": "(organization)",
+            "GPE": "(address)",
+            "LOC": "(address)",
+        }
 
-        # Address keywords used to disambiguate GPE/LOC entities
+        # Address keywords used for context-aware address detection
         self.address_keywords = [
-            "street", "road", "nagar", "colony", "flat", "block",
-            "district", "chennai", "mumbai", "delhi", "bangalore",
-            "india",
+            "street", "road", "salai", "nagar", "colony", "square", "chennai",
+            "mumbai", "delhi", "bangalore", "hyderabad", "pune", "kolkata",
+            "floor", "building", "apartment", "flat", "block", "sector", "lane"
         ]
 
-        # Common tokens that spaCy may falsely label as PERSON; skip these
-        self.ignore_person_terms = {
-            "email",
-            "phone",
-            "address",
-            "pincode",
-            "gstin",
-            "ifsc",
-            "pan",
-            "aadhaar",
-            "account",
+        # Legal keywords to skip for ORG detection
+        self.legal_keywords = {
+            "high court", "supreme court", "district court", "tribunal",
+            "income tax department", "gst department", "ministry", "government"
         }
+
+        # Min confidence required for redaction
+        self.min_confidence = 0.75
+        self.regex_confidence = 0.95
+        self.ner_confidence = 0.75
+
+        # Redaction threshold (30% of words)
+        self.redaction_threshold = getattr(settings, "PII_REDACTION_THRESHOLD", 0.3)
 
     # =====================================================
     # MAIN REDACTION FUNCTION
     # =====================================================
     def redact(self, text: str) -> Dict[str, Any]:
-        """Deterministic span-based PII redaction engine.
+        """Multi-layer PII detection and global redaction engine with entity memory."""
+        if not text:
+            return {"clean_text": text, "entities_removed": 0, "redaction_log": []}
 
-        Collects all candidate spans, resolves overlaps, and applies redactions
-        in reverse order (end to start) to avoid position shifting issues.
-        """
+        # Memory of detected entities (sets to ensure uniqueness)
+        detected_entities: Dict[str, set] = {
+            "name": set(),
+            "address": set(),
+            "pan": set(),
+            "aadhaar": set(),
+            "gstin": set(),
+            "phone": set(),
+            "email": set(),
+            "account_number": set(),
+            "ifsc": set(),
+            "credit_card": set(),
+            "organization": set(),
+        }
 
-        spans: List[Dict[str, Any]] = []
+        # ----- 1. Field-Based Extraction (Primary Logic) -----
+        # Detect structured fields like "Name: Ramesh"
+        for field, pattern in self.field_patterns.items():
+            flags = re.IGNORECASE
+            if field == "address":
+                flags |= re.DOTALL
+            
+            for m in re.finditer(pattern, text, flags=flags):
+                val = m.group(1).strip()
+                if len(val) > 2:
+                    detected_entities[field].add(val)
 
-        def add_span(start: int, end: int, label: str, original: str):
-            # ignore spans that already contain a token
-            if re.search(r"\([A-Z]+\)", original):
-                return
-            spans.append({"start": start, "end": end, "type": label, "original": original})
+        # ----- 2. Fallback Detection (Regex + NER) -----
+        # Layer 1: Regex
+        for label, pattern in self.patterns.items():
+            for m in re.finditer(pattern, text):
+                val = m.group().strip()
+                mapped_label = label.lower().replace("account_no", "account_number")
+                if mapped_label in detected_entities:
+                    detected_entities[mapped_label].add(val)
 
-        def resolve_overlaps(spans_list: List[Dict[str, Any]]):
-            """Remove overlapping spans, keeping the longest one."""
-            if not spans_list:
-                return []
-            spans_sorted = sorted(spans_list, key=lambda s: (s["start"], -s["end"]))
-            result = [spans_sorted[0]]
-            for span in spans_sorted[1:]:
-                last = result[-1]
-                if span["start"] < last["end"]:
-                    # overlapping; keep the longer span
-                    if span["end"] - span["start"] > last["end"] - last["start"]:
-                        result[-1] = span
-                else:
-                    result.append(span)
-            return result
-
-        # ===== REGEX DETECTIONS =====
-        regex_rules = [
-            ("PAN", self.patterns["PAN"]),
-            ("AADHAAR", self.patterns["AADHAAR"]),
-            ("PHONE", self.patterns["PHONE"]),
-            ("EMAIL", self.patterns["EMAIL"]),
-            ("IFSC", self.patterns["IFSC"]),
-            ("GSTIN", self.patterns["GSTIN"]),
-            ("ACCOUNT", self.patterns["ACCOUNT"]),
-            ("PINCODE", self.patterns["PINCODE"]),
-        ]
-        for label, patt in regex_rules:
-            for m in re.finditer(patt, text):
-                add_span(m.start(), m.end(), label, m.group())
-
-        # Remove ACCOUNT spans that overlap with AADHAAR
-        aadhaars = [(s["start"], s["end"]) for s in spans if s["type"] == "AADHAAR"]
-        spans = [
-            s for s in spans
-            if not (s["type"] == "ACCOUNT" and any(
-                a0 <= s["start"] < a1 or a0 < s["end"] <= a1
-                for a0, a1 in aadhaars
-            ))
-        ]
-
-        # ===== LINE-BASED NAME DETECTION =====
-        # Match lines like "Name: John Doe" but NOT "PAN: ..." or other keys
-        for m in re.finditer(r"(?im)^name\s*:\s*([^\n]+)$", text):
-            val = m.group(1).strip()
-            # Skip if the value looks like a code (all caps, contains digits)
-            if len(val) > 3 and not re.match(r"^[A-Z0-9]+$", val):
-                add_span(m.start(1), m.end(1), "NAME", val)
-
-        # ===== ADDRESS BLOCK DETECTION =====
-        # Match "Address:" followed by content on the same line(s)
-        # Stop at the next line that starts with a known key
-        pattern = r"(?i)address\s*[:\-]\s*([^\n]+)"
-        for m in re.finditer(pattern, text):
-            addr_text = m.group(0).strip()
-            if len(addr_text) > 10:  # avoid very short matches
-                add_span(m.start(), m.end(), "ADDRESS_BLOCK", addr_text)
-
-        # ===== SPACY NER DETECTION =====
+        # Layer 2: NER
         if self.nlp:
             doc = self.nlp(text)
-            # Get all existing spans for overlap checking
-            existing_spans = [(s["start"], s["end"]) for s in spans]
-            
             for ent in doc.ents:
-                # Skip if overlaps with an existing span
-                overlaps = any(
-                    e_start < ent.end_char and ent.start_char < e_end
-                    for e_start, e_end in existing_spans
-                )
-                if overlaps:
-                    continue
-                    
+                val = ent.text.strip()
                 if ent.label_ == "PERSON":
-                    original = ent.text.strip()
-                    lower = original.lower()
-                    # Skip common non-names
-                    if lower in self.ignore_person_terms or len(original) < 3:
-                        continue
-                    # Skip if it looks like a code (all caps with digits)
-                    if re.match(r"^[A-Z0-9]+$", original):
-                        continue
-                    add_span(ent.start_char, ent.end_char, "NAME", original)
-                elif ent.label_ in ("GPE", "LOC") and len(ent.text) > 4:
-                    # Check if address keywords appear nearby (within 80 chars)
-                    ctx = text[max(0, ent.start_char - 80) : ent.end_char + 80].lower()
-                    if any(k in ctx for k in self.address_keywords):
-                        add_span(ent.start_char, ent.end_char, "ADDRESS", ent.text)
+                    if len(val) >= 3:
+                        detected_entities["name"].add(val)
+                elif ent.label_ == "ORG":
+                    if val.lower() not in self.legal_keywords:
+                        detected_entities["organization"].add(val)
+                elif ent.label_ in ("GPE", "LOC"):
+                    if len(val) >= 3:
+                        detected_entities["address"].add(val)
 
-        # ===== RESOLVE OVERLAPS AND SORT =====
-        final_spans = resolve_overlaps(spans)
-        final_spans.sort(key=lambda s: s["start"])
+        # Merge ADDRESS logic (from previous iteration)
+        # If multiple tokens formed an address block, they'd be captured by field patterns or NER.
+        # Global redaction will handle them if added to the memory.
 
-        # ===== RECONSTRUCT TEXT (reverse order to avoid position shifts) =====
-        redaction_log: List[Dict[str, Any]] = []
-        final_spans.sort(key=lambda s: s["start"], reverse=True)  # reverse order
-        
+        # ----- 3. Global Redaction (consistency across document) -----
         result_text = text
-        for sp in final_spans:
-            token = f"({sp['type']})"
-            result_text = result_text[:sp["start"]] + token + result_text[sp["end"]:]
-            redaction_log.append(
-                {
-                    "type": sp["type"],
-                    "original": sp["original"],
-                    "replacement": token,
-                    "start": sp["start"],
-                    "end": sp["end"],
-                }
-            )
+        redacted_log = []
+        
+        # Collect all items to redact with their placeholders
+        redaction_items = []
+        for field, values in detected_entities.items():
+            placeholder = self.placeholders.get(field, f"({field})")
+            for val in values:
+                if val:
+                    redaction_items.append({
+                        "original": val,
+                        "placeholder": placeholder,
+                        "type": field.upper()
+                    })
 
-        # Reverse log to maintain chronological order
-        redaction_log.reverse()
+        # Sort by length DESC to avoid partial matches (e.g., "Ram" in "Ramesh")
+        redaction_items.sort(key=lambda x: len(x["original"]), reverse=True)
 
+        # Track what we've actually replaced
+        replaced_count = 0
+        
+        for item in redaction_items:
+            # Use word boundaries to prevent partial matches (e.g., "Ram" in "Ramesh")
+            # re.escape is still needed for special characters in the entity value
+            pattern = rf"\b{re.escape(item['original'])}\b"
+            
+            try:
+                new_text, count = re.subn(pattern, item["placeholder"], result_text, flags=re.IGNORECASE)
+                if count > 0:
+                    result_text = new_text
+                    replaced_count += count
+                    redacted_log.append({
+                        "type": item["type"],
+                        "original": item["original"],
+                        "replacement": item["placeholder"],
+                        "count": count
+                    })
+            except Exception as e:
+                # Fallback to no boundaries if word boundaries cause issues (e.g. non-word chars)
+                try:
+                    pattern_fallback = re.escape(item["original"])
+                    new_text, count = re.subn(pattern_fallback, item["placeholder"], result_text, flags=re.IGNORECASE)
+                    if count > 0:
+                        result_text = new_text
+                        replaced_count += count
+                except Exception:
+                    print(f"[PII] Redaction failed for {item['original']}: {e}")
+
+        # ----- 4. Safety Check -----
+        original_word_count = len(re.findall(r"\w+", text))
+        if original_word_count > 0 and (replaced_count / original_word_count) > self.redaction_threshold:
+            print(f"[PII] Safety check triggered: {replaced_count} entities in {original_word_count} words (>30%). Reverting.")
+            return {
+                "clean_text": text,
+                "entities_removed": 0,
+                "redaction_log": [],
+                "safety_check_triggered": True
+            }
+
+        print(f"[PII] Global Redaction: {replaced_count} matches replaced.")
+        
         return {
             "clean_text": result_text,
-            "entities_removed": len(redaction_log),
-            "redaction_log": redaction_log,
+            "entities_removed": replaced_count,
+            "redaction_log": redacted_log,
         }
 

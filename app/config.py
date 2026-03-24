@@ -27,4 +27,7 @@ class Settings:
     MAX_RETRIES: int = 3
     PROCESSING_TIMEOUT: int = 120  # seconds
 
+    # PII Settings
+    PII_REDACTION_THRESHOLD: float = float(os.getenv("PII_REDACTION_THRESHOLD", 0.3))
+
 settings = Settings()
