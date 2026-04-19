@@ -11,8 +11,9 @@ class LockService:
     """
 
     def __init__(self, lock_path: str = "processing.lock"):
+        # Keep lock path stable and workspace-relative.
         os.makedirs(os.path.dirname(lock_path) or ".", exist_ok=True)
-        self.lock_path = lock_path
+        self.lock_path = os.path.abspath(lock_path)
         self._lock = FileLock(self.lock_path)
 
     def acquire_non_blocking(self) -> bool:
@@ -28,6 +29,12 @@ class LockService:
         try:
             if self._lock.is_locked:
                 self._lock.release()
+            # Best-effort cleanup so stale files don't confuse operators.
+            try:
+                if os.path.exists(self.lock_path):
+                    os.remove(self.lock_path)
+            except Exception:
+                pass
         except Exception:
             # best-effort release
             pass
@@ -39,5 +46,10 @@ class LockService:
     def __exit__(self, exc_type, exc, tb):
         try:
             self._lock.release()
+            try:
+                if os.path.exists(self.lock_path):
+                    os.remove(self.lock_path)
+            except Exception:
+                pass
         except Exception:
             pass

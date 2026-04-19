@@ -80,4 +80,41 @@ class S3Service:
             except ClientError as e:
                 if attempt == settings.MAX_RETRIES:
                     return False
-                time.sleep(2 ** (attempt - 1))
+                time.sleep(2 ** (attempt - 1))
+
+    def object_exists(self, key: str) -> bool:
+        """Return True if the object exists in the bucket."""
+        for attempt in range(1, settings.MAX_RETRIES + 1):
+            try:
+                self.s3.head_object(Bucket=self.bucket, Key=key)
+                return True
+            except ClientError as e:
+                code = e.response.get("Error", {}).get("Code", "")
+                if code in ("404", "NotFound", "NoSuchKey"):
+                    return False
+                if attempt == settings.MAX_RETRIES:
+                    return False
+                time.sleep(2 ** (attempt - 1))
+        return False
+
+    def delete_file(self, key: str) -> bool:
+        """Delete an object from S3."""
+        for attempt in range(1, settings.MAX_RETRIES + 1):
+            try:
+                self.s3.delete_object(Bucket=self.bucket, Key=key)
+                return True
+            except ClientError:
+                if attempt == settings.MAX_RETRIES:
+                    return False
+                time.sleep(2 ** (attempt - 1))
+
+    @staticmethod
+    def cleaned_prefix(doc_id: str) -> str:
+        return f"cleaned/{doc_id}/"
+
+    @staticmethod
+    def original_prefix(doc_id: str) -> str:
+        return f"original/{doc_id}/"
+
+    def s3_uri(self, key: str) -> str:
+        return f"s3://{self.bucket}/{key}"

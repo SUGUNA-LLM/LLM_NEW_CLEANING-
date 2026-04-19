@@ -11,6 +11,8 @@ from PIL import Image
 from pdf2image import convert_from_path
 import unicodedata
 from app.config import settings
+import hashlib
+from typing import Dict, Tuple
 
 
 class ExtractionService:
@@ -19,6 +21,9 @@ class ExtractionService:
         pytesseract.pytesseract.tesseract_cmd = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
         
         self.min_threshold = settings.MIN_TEXT_EXTRACTED
+        self.ocr_trigger_chars = max(int(getattr(settings, "OCR_TRIGGER_CHARS", 200)), 1)
+        # In-memory cache: file_sha256 -> (text, page_count)
+        self._cache: Dict[str, Tuple[str, int]] = {}
         # Common MIME types to format mapping
         self.mime_map = {
             "application/pdf": "pdf",
@@ -52,9 +57,22 @@ class ExtractionService:
         ext = os.path.splitext(file_path)[1].lower()
         return ext.strip(".")
 
-    def extract_text(self, file_path: str):
-        """Main entry point for text extraction with robust fallback logic and retries."""
+    def _sha256_file(self, file_path: str) -> str:
+        h = hashlib.sha256()
+        with open(file_path, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    def extract_text(self, file_path: str, file_hash: str = None):
+        """Main entry point for text extraction with robust fallback logic, caching, and retries."""
         filename = os.path.basename(file_path)
+        cache_key = file_hash or self._sha256_file(file_path)
+        cached = self._cache.get(cache_key)
+        if cached:
+            text, page_count = cached
+            print(f"[EXTRACTION CACHE HIT] {filename} | Length: {len(text)}")
+            return text, page_count
         
         for attempt in range(1, settings.MAX_RETRIES + 1):
             try:
@@ -101,14 +119,18 @@ class ExtractionService:
                     method_used = "fallback_direct_read"
 
                 # 2. Fallback / Low-Text Phase
-                if not text or len(text.strip()) == 0:
+                extracted_len = len(text.strip()) if text else 0
+                if file_type == "pdf" and extracted_len < self.ocr_trigger_chars:
+                    print(
+                        f"[WARNING] Low-text PDF extraction for {filename} "
+                        f"(len={extracted_len} < {self.ocr_trigger_chars}). Triggering OCR fallback..."
+                    )
+                    text = (text or "") + "\n" + self._extract_pdf_ocr(file_path)
+                    page_count = page_count or 1
+                    method_used = "pdf_plumber/pypdf + ocr_fallback"
+                elif (not text) or extracted_len == 0:
                     print(f"[WARNING] Empty extraction for {filename}. Triggering fallback...")
-                    
-                    if file_type == "pdf":
-                        text = self._extract_pdf_ocr(file_path)
-                        page_count = page_count or 1
-                        method_used = "pdf_ocr_full"
-                    elif file_type == "doc":
+                    if file_type == "doc":
                         text = self._extract_doc_via_conversion(file_path)
                         page_count = 1
                         method_used = "doc_conversion_soffice"
@@ -124,6 +146,7 @@ class ExtractionService:
                     text = unicodedata.normalize("NFKC", text)
 
                 print(f"[EXTRACTION SUCCESS] {filename} | Length: {len(text)} | Method: {method_used}")
+                self._cache[cache_key] = (text, page_count)
                 return text, page_count
 
             except Exception as e:
@@ -145,9 +168,6 @@ class ExtractionService:
                     try:
                         page_text = page.extract_text() or ""
                         text += page_text
-                        if len(page_text.strip()) < 20:
-                            page_ocr = self._ocr_single_page(file_path, pno)
-                            text += page_ocr
                     except Exception:
                         continue
         except Exception:

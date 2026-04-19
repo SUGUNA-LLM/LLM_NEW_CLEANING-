@@ -1,25 +1,32 @@
+import json
 import os
 import re
 import time
+import asyncio
 from datetime import datetime
 from enum import Enum
 from typing import Optional
 from threading import Lock
 
+from filelock import FileLock, Timeout as FileLockTimeout
 from tqdm import tqdm
 
 from app.services.s3_service import S3Service
 from app.services.extraction_service import ExtractionService
+from app.services.legal_extraction_service import LegalExtractionService
+from app.services.ocr_correction_service import OCRCorrectionService
+from app.services.legal_structure_service import LegalStructureService
 from app.services.classification_service import ClassificationService
-from app.services.csv_service import CSVService
 from app.services.pii_service import PIIService
-from app.services.text_normalization_service import normalize_text
+from app.services import text_normalization_service
 from app.services.text_cleaning_service import TextCleaningService
 from app.services.hashing_service import HashingService
 from app.services.validation_service import ValidationService
 from app.services.logging_service import LoggingService
 from app.services.lock_service import LockService
 from app.services import json_builder
+from app.services.markdown_service import json_to_markdown
+from app.services.pdf_service import markdown_to_pdf
 import tiktoken
 from app.config import settings
 
@@ -33,7 +40,7 @@ from app.metrics import (
 
 SUPPORTED_EXTENSIONS = [
     ".pdf", ".txt", ".doc", ".docx",
-    ".xls", ".xlsx", ".csv",
+    ".xls", ".xlsx",
     ".ppt", ".pptx",
     ".json", ".xml",
     ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp"
@@ -50,8 +57,12 @@ class ProcessingService:
     def __init__(self):
         self.s3 = S3Service()
         self.extractor = ExtractionService()
+        self.legal_extractor = LegalExtractionService(
+            tesseract_cmd=r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+        )
+        self.ocr_corrector = OCRCorrectionService()
+        self.legal_structurer = LegalStructureService()
         self.classifier = ClassificationService()
-        self.csv_service = CSVService()
         self.pii_service = PIIService()
         self.cleaner = TextCleaningService()
         self.hashing = HashingService()
@@ -79,12 +90,21 @@ class ProcessingService:
             "total": 0,
         }
 
+        # status throttling
+        self._status_cache = None
+        self._status_cache_ts = 0.0
+
     # ---------------------------------------------------------
     # STATUS
     # ---------------------------------------------------------
 
     def get_status(self) -> dict:
-        return {
+        now = time.time()
+        # throttle status to reduce polling load
+        if self._status_cache and (now - self._status_cache_ts) < 1.0:
+            return self._status_cache
+
+        status = {
             "is_processing": self.is_processing,
             "current_state": self.current_state.value,
             "current_stage": self.current_stage,
@@ -92,6 +112,9 @@ class ProcessingService:
             "stats": self.stats.copy(),
             "error": self.error,
         }
+        self._status_cache = status
+        self._status_cache_ts = now
+        return status
 
     def _reset_state(self):
         with self._state_lock:
@@ -164,14 +187,9 @@ class ProcessingService:
                     processed_count += 1
                     continue
 
-                try:
-                    text, page_count = self.extractor.extract_text(local_path)
-                except Exception as e:
-                    self._handle_file_failure(file_key, "triage_extraction", str(e))
-                    results.append({"file": filename, "status": "extraction_failed", "error": str(e)})
-                    processed_count += 1
-                    continue
-                if self._is_book(text, page_count, filename):
+                # Do NOT extract during triage (extraction must happen once in processing pipeline)
+                is_book = file_size >= getattr(settings, "BOOK_FILE_SIZE_THRESHOLD", 20 * 1024 * 1024)
+                if is_book:
                     dest_key = f"raw/books/{session_id}/{filename}" if session_id else f"raw/books/{filename}"
                     self.s3.move_file(file_key, dest_key)
                     results.append({"file": filename, "status": "moved_to_books"})
@@ -255,11 +273,11 @@ class ProcessingService:
             print(f"PIPELINE START: {session_id or 'default'}")
             print(f"{'='*60}\n")
 
-            # Phase 1: Segregation
-            self.current_stage = "Triage (Segregation)"
+            # Phase 1: (optional) Segregation without extraction
+            self.current_stage = "Triage (Segregation - no extraction)"
             self.process_unprocessed_files(session_id=session_id)
 
-            # Recalculate totals based on what was successfully segregated
+            # Gather all files (documents + books) and process in one unified pipeline
             doc_prefix = f"raw/documents/{session_id}/" if session_id else "raw/documents/"
             book_prefix = f"raw/books/{session_id}/" if session_id else "raw/books/"
             
@@ -268,17 +286,12 @@ class ProcessingService:
             
             initial_count = len(docs_to_process) + len(books_to_process)
             self.stats["total"] = initial_count
-            print(f"\n[PHASE] Analysis started. Total items: {initial_count}\n")
+            print(f"\n[PHASE] Unified processing started. Total items: {initial_count}\n")
 
-            # Phase 2: Documents
-            if docs_to_process:
-                self.current_stage = "Processing documents"
-                self.process_documents(session_id=session_id)
-
-            # Phase 3: Books
-            if books_to_process:
-                self.current_stage = "Processing books"
-                self.process_books(session_id=session_id)
+            all_keys = docs_to_process + books_to_process
+            if all_keys:
+                self.current_stage = "Processing files (parallel)"
+                self._process_keys_parallel(all_keys)
 
             # Final Verification
             total_finished = self.stats["processed"] + self.stats["failed"] + self.stats["duplicates"] + self.stats["review"]
@@ -300,6 +313,41 @@ class ProcessingService:
             self.error = msg
         finally:
             self._finalize_state(error=self.error)
+
+    def _process_keys_parallel(self, file_keys: list[str]) -> list:
+        """Process many S3 keys in parallel (threaded) with asyncio gather."""
+        async def runner():
+            sem = asyncio.Semaphore(int(getattr(settings, "MAX_CONCURRENT_FILES", 4)))
+            async def one(key: str):
+                async with sem:
+                    filename = os.path.basename(key)
+                    return await asyncio.to_thread(self._process_single_file, key, filename)
+            tasks = [one(k) for k in file_keys]
+            return await asyncio.gather(*tasks)
+
+        try:
+            results = asyncio.run(runner())
+        except RuntimeError:
+            # if already in an event loop (rare in background threads), fallback sequential
+            results = [self._process_single_file(k, os.path.basename(k)) for k in file_keys]
+
+        # Update global stats from per-file results (avoid races inside threads)
+        for r in results:
+            status = (r or {}).get("status")
+            if status == "duplicate_skipped":
+                self.stats["duplicates"] += 1
+                DUPLICATES_SKIPPED.inc()
+            elif status == "processed":
+                if (r or {}).get("processing_status") == "AUTO_APPROVED":
+                    self.stats["processed"] += 1
+                    TOTAL_PROCESSED.inc()
+                else:
+                    self.stats["review"] += 1
+                    REVIEWED.inc()
+            elif status and status.startswith("failed"):
+                # failures are counted by _handle_file_failure already
+                pass
+        return results
 
     # ---------------------------------------------------------
     # DOCUMENT PROCESSING
@@ -324,7 +372,7 @@ class ProcessingService:
             filename = os.path.basename(file_key)
             try:
                 self.logger.log_event("file_processing_started", filename)
-                result = self._process_single_document(file_key, filename)
+                result = self._process_single_file(file_key, filename)
                 results.append(result)
 
                 status = result.get("status")
@@ -332,7 +380,7 @@ class ProcessingService:
                     self.stats["duplicates"] += 1
                     DUPLICATES_SKIPPED.inc()
                     success_count += 1
-                elif status == "document_processed":
+                elif status == "processed":
                     if result.get("processing_status") == "AUTO_APPROVED":
                         self.stats["processed"] += 1
                         TOTAL_PROCESSED.inc()
@@ -359,118 +407,249 @@ class ProcessingService:
         return results
 
     def _process_single_document(self, file_key: str, filename: str):
-        """Strict 10-step sequential processing for a single document."""
+        """Backward-compatible wrapper (documents use the unified pipeline)."""
+        return self._process_single_file(file_key, filename)
+
+    def _process_single_file(self, file_key: str, filename: str):
+        """Unified pipeline: extract → clean → normalize → PII → classify → validate → JSON → MD → PDF → store outputs."""
         start_ts = time.time()
         start_ms = int(start_ts * 1000)
         local_path = os.path.join("temp", filename)
-        file_hash = None
+        json_path = ""
+        md_path = ""
+        pdf_path = ""
+        timings_ms = {}
 
         def check_timeout():
-            if time.time() - start_ts > settings.PROCESSING_TIMEOUT:
+            # Allow books to run longer (OCR + large text). Default is 120s for documents.
+            timeout_s = float(getattr(settings, "PROCESSING_TIMEOUT", 120))
+            if is_book:
+                timeout_s = float(getattr(settings, "BOOK_PROCESSING_TIMEOUT", timeout_s * 4))
+            if time.time() - start_ts > timeout_s:
                 raise TimeoutError("Processing timeout exceeded")
 
         try:
-            # Step 1: Segregation (Logic already happened in process_unprocessed_files)
-            is_legal_book = "raw/books/" in file_key or "/books/" in file_key
-            
-            # Step 2: Download & Download Verification
+            # Books are not a separate pipeline; we only adjust behavior.
+            is_book = ("raw/books/" in file_key) or ("/books/" in file_key)
+
             check_timeout()
             if not self.s3.download_file(file_key, local_path):
                 self._handle_file_failure(file_key, "download", "S3 download failed")
                 return {"file": filename, "status": "failed_download"}
 
-            # Step 3: Text Extraction
             check_timeout()
-            try:
-                raw_text, _ = self.extractor.extract_text(local_path)
-            except Exception as e:
-                self._handle_file_failure(file_key, "extraction", str(e))
-                return {"file": filename, "status": "failed_extraction", "error": str(e)}
+            # For legal books/acts, do layout-preserving extraction via PyMuPDF blocks + OCR fallback.
+            if is_book and filename.lower().endswith(".pdf"):
+                t0 = time.perf_counter()
+                extraction = self.legal_extractor.extract_pdf_with_layout(
+                    local_path, ocr_trigger_chars=int(getattr(settings, "OCR_TRIGGER_CHARS", 200))
+                )
+                raw_text = extraction.get("text", "")
+                timings_ms["extraction_ms"] = int((time.perf_counter() - t0) * 1000)
+            else:
+                try:
+                    t0 = time.perf_counter()
+                    raw_text, _ = self.extractor.extract_text(local_path)
+                    extraction = {"text": raw_text, "page_count": None, "blocks": []}
+                    timings_ms["extraction_ms"] = int((time.perf_counter() - t0) * 1000)
+                except Exception as e:
+                    self._handle_file_failure(file_key, "extraction", str(e))
+                    return {"file": filename, "status": "failed_extraction", "error": str(e)}
 
             if not raw_text or len(raw_text.strip()) == 0:
                 self._handle_file_failure(file_key, "extraction", "Extraction failed: empty content")
                 return {"file": filename, "status": "failed_extraction"}
 
-            # Step 4: Text Cleaning
             check_timeout()
-            clean_text = self.cleaner.clean(raw_text)
+            t0 = time.perf_counter()
+            # Keep legal structure: do not collapse newlines aggressively for books.
+            if is_book:
+                clean_text = self.ocr_corrector.correct(raw_text)
+                clean_text = self.cleaner.clean(clean_text)
+            else:
+                clean_text = self.cleaner.clean(raw_text)
+            timings_ms["cleaning_ms"] = int((time.perf_counter() - t0) * 1000)
 
-            # Step 5: Text Normalization
             check_timeout()
-            normalized_output = normalize_text(clean_text)
-            classification_text = normalized_output["normalized_for_classification"]
+            t0 = time.perf_counter()
+            if is_book:
+                # preserve newlines for structure parsing; only build classification text when needed
+                normalized_output = {
+                    "clean_text": clean_text,
+                    "normalized_for_classification": " ".join(clean_text.split()).lower(),
+                }
+            else:
+                normalized_output = text_normalization_service.normalize_text(clean_text)
+            timings_ms["normalization_ms"] = int((time.perf_counter() - t0) * 1000)
 
-            # Step 6: Classification (Domain + Subdomain)
             check_timeout()
-            force_type = "book" if is_legal_book else None
-            classification = self.classifier.classify_document(classification_text, filename, force_type=force_type)
+            t0 = time.perf_counter()
+            if is_book:
+                # For statutes/acts, PII is not typically present; keep text untouched.
+                self.logger.info("Processing as BOOK — Skipping PII redaction")
+                pii_result = {"redaction_log": []}
+                pii_cleaned = clean_text
+            else:
+                pii_result = self.pii_service.redact(clean_text)
+                pii_cleaned = pii_result["clean_text"]
+            timings_ms["pii_ms"] = int((time.perf_counter() - t0) * 1000)
+
+            check_timeout()
+            t0 = time.perf_counter()
+            force_type = "book" if is_book else None
+            classification = self.classifier.classify_document(
+                pii_cleaned,
+                filename,
+                force_type=force_type,
+            )
             domain = classification.get("domain", "OTHER").lower()
             sub_domain = classification.get("sub_domain", "OTHER").lower()
             classification_confidence = float(classification.get("confidence", 0))
+            timings_ms["classification_ms"] = int((time.perf_counter() - t0) * 1000)
 
-            # Step 7: Confidence Validation
-            # Initial domain check
-            valid_domains = ["gst", "tds", "it", "roc"]
-            if domain not in valid_domains:
-                self._handle_file_failure(file_key, "validation", f"Invalid domain: {domain}")
-                return {"file": filename, "status": "failed_invalid_domain"}
+            # Books may be classified as LEGAL/BOOK; do not fail validation for that.
+            # For non-book documents, restrict to supported tax domains.
+            if not is_book:
+                valid_domains = ["gst", "tds", "it", "roc"]
+                if domain not in valid_domains:
+                    self._handle_file_failure(file_key, "validation", f"Invalid domain: {domain}")
+                    return {"file": filename, "status": "failed_invalid_domain"}
 
-            # Adjusted confidence
+            t0 = time.perf_counter()
             validation_confidence = self.validation.adjust_confidence(
-                domain, sub_domain, classification_confidence, clean_text
+                domain, sub_domain, classification_confidence, pii_cleaned
             )
+            timings_ms["validation_ms"] = int((time.perf_counter() - t0) * 1000)
 
-            # Step 8: PII Redaction (SKIP for Legal Books)
             check_timeout()
-            if is_legal_book:
-                self.logger.info("Processing as BOOK (forced) - Skipping PII redaction")
-                final_clean_text = clean_text
-            else:
-                pii_result = self.pii_service.redact(clean_text)
-                final_clean_text = pii_result["clean_text"]
+            file_hash = self.hashing.generate_hash(pii_cleaned)
 
-            # Step 9: Hash Generation & Duplicate Detection (Early + Final)
-            # Generate hash from cleaned content if needed
-            check_timeout()
-            file_hash = self.hashing.generate_hash(final_clean_text)
-
-            if self.csv_service.document_hash_exists(file_hash):
-                self.s3.move_file(file_key, f"raw/documents/duplicate/{filename}")
+            cleaned_prefix = self.s3.cleaned_prefix(file_hash)
+            original_prefix = self.s3.original_prefix(file_hash)
+            marker_key = f"{cleaned_prefix}cleaned.json"
+            if self.s3.object_exists(marker_key):
+                dup_folder = "books" if is_book else "documents"
+                self.s3.move_file(file_key, f"raw/{dup_folder}/duplicate/{filename}")
                 self.logger.log_event("duplicate_detected", filename)
                 return {
                     "file": filename,
                     "status": "duplicate_skipped",
+                    "doc_id": file_hash,
                     "file_hash": file_hash,
-                    "confidence": int(validation_confidence)
+                    "confidence": int(validation_confidence),
                 }
 
-            # Step 10: CSV Storage & Final Move
-            check_timeout()
             threshold = settings.CONFIDENCE_THRESHOLD
             processing_status = "AUTO_APPROVED" if int(validation_confidence) >= threshold else "REVIEW"
 
-            structured_json = json_builder.build_document_structured(
-                domain=domain,
-                sub_domain=sub_domain,
-                clean_text=final_clean_text,
-                filename=filename,
-                file_hash=file_hash,
-                classification_confidence=int(classification_confidence),
-                validation_adjusted_confidence=int(validation_confidence),
-                processing_status=processing_status,
-                entities_removed=0 if is_legal_book else len(pii_result["redaction_log"]),
-            )
+            t0 = time.perf_counter()
+            if is_book:
+                # Structure parsing + footnotes separation (basic heuristic from blocks)
+                footnotes = []
+                for b in (extraction.get("blocks") or []):
+                    txt = (b.get("text") or "").strip()
+                    if not txt:
+                        continue
+                    # heuristic: footnotes are often short lines with leading digits/* and near end of page
+                    if re.match(r"^\s*(\*+|\d+[\.\)])\s+\S+", txt) and len(txt) < 240:
+                        footnotes.append(txt)
+                legal_structure = self.legal_structurer.parse(pii_cleaned)
+                structured_json = json_builder.build_legal_document_structured(
+                    filename=filename,
+                    file_hash=file_hash,
+                    clean_text=pii_cleaned,
+                    legal_structure=legal_structure,
+                    footnotes=footnotes,
+                    extraction=extraction,
+                )
+            else:
+                structured_json = json_builder.build_document_structured(
+                    domain=domain,
+                    sub_domain=sub_domain,
+                    clean_text=pii_cleaned,
+                    filename=filename,
+                    file_hash=file_hash,
+                    classification_confidence=int(classification_confidence),
+                    validation_adjusted_confidence=int(validation_confidence),
+                    processing_status=processing_status,
+                    entities_removed=0 if is_book else len(pii_result.get("redaction_log", [])),
+                )
+            timings_ms["json_ms"] = int((time.perf_counter() - t0) * 1000)
 
-            record = json_builder.build_document_csv_record(structured_json)
-            self.csv_service.append_documents(record)
+            lock_path = os.path.join("temp", f"cleaned_{file_hash}.lock")
+            os.makedirs("temp", exist_ok=True)
+            safe_orig = os.path.basename(filename)
+            json_path = os.path.join("temp", f"{file_hash}_cleaned.json")
+            md_path = os.path.join("temp", f"{file_hash}_cleaned.md")
+            pdf_path = os.path.join("temp", f"{file_hash}_cleaned.pdf")
 
-            target_path = (
-                f"processed/{domain}/{sub_domain}/{filename}"
-                if processing_status == "AUTO_APPROVED"
-                else f"review/{filename}"
-            )
+            file_lock = FileLock(lock_path)
+            try:
+                file_lock.acquire(timeout=float(settings.PROCESSING_TIMEOUT))
+            except FileLockTimeout:
+                self._handle_file_failure(
+                    file_key, "lock_timeout", "Could not acquire cleaned/ write lock"
+                )
+                return {"file": filename, "status": "error", "error": "lock_timeout"}
 
-            self.s3.move_file(file_key, target_path)
+            try:
+                if self.s3.object_exists(marker_key):
+                    dup_folder = "books" if is_book else "documents"
+                    self.s3.move_file(file_key, f"raw/{dup_folder}/duplicate/{filename}")
+                    self.logger.log_event("duplicate_detected", filename)
+                    return {
+                        "file": filename,
+                        "status": "duplicate_skipped",
+                        "doc_id": file_hash,
+                        "file_hash": file_hash,
+                        "confidence": int(validation_confidence),
+                    }
+
+                with open(json_path, "w", encoding="utf-8") as f:
+                    json.dump(structured_json, f, ensure_ascii=False, indent=2)
+
+                md_content = json_to_markdown(structured_json)
+                with open(md_path, "w", encoding="utf-8") as f:
+                    f.write(md_content)
+
+                pdf_generated = False
+                try:
+                    markdown_to_pdf(md_content, pdf_path)
+                    pdf_generated = True
+                except Exception as e:
+                    # PDF generation is a best-effort artifact. Missing optional PDF deps
+                    # (e.g., `weasyprint`, `xhtml2pdf`) should not fail the whole pipeline.
+                    self.logger.log_error(
+                        f"PDF generation failed for {filename}", error=str(e)
+                    )
+
+                if not self.s3.upload_file(json_path, f"{cleaned_prefix}cleaned.json"):
+                    raise RuntimeError("S3 upload failed: cleaned.json")
+                if not self.s3.upload_file(md_path, f"{cleaned_prefix}cleaned.md"):
+                    raise RuntimeError("S3 upload failed: cleaned.md")
+                if pdf_generated:
+                    if not self.s3.upload_file(pdf_path, f"{cleaned_prefix}cleaned.pdf"):
+                        raise RuntimeError("S3 upload failed: cleaned.pdf")
+                # Original file: store in BOTH places so the bucket UI next to cleaned.* is complete:
+                # - cleaned/{doc_id}/original.<ext>  (same folder as json/md/pdf)
+                # - original/{doc_id}/original.<ext> (archive layout)
+                _root, orig_ext = os.path.splitext(safe_orig)
+                orig_ext = orig_ext or ".bin"
+                original_key_cleaned = f"{cleaned_prefix}original{orig_ext}"
+                original_key_archive = f"{original_prefix}original{orig_ext}"
+                if not self.s3.upload_file(local_path, original_key_cleaned):
+                    raise RuntimeError("S3 upload failed: original file (cleaned prefix)")
+                if not self.s3.upload_file(local_path, original_key_archive):
+                    raise RuntimeError("S3 upload failed: original file (original prefix)")
+
+                if not self.s3.delete_file(file_key):
+                    self.logger.warning(f"Could not remove raw object after ingest: {file_key}")
+            finally:
+                if file_lock.is_locked:
+                    try:
+                        file_lock.release()
+                    except Exception:
+                        pass
 
             duration_ms = int(time.time() * 1000) - start_ms
             self.logger.log_processed_file(
@@ -481,17 +660,28 @@ class ProcessingService:
                 confidence=int(validation_confidence),
                 processing_status=processing_status,
                 duration_ms=duration_ms,
+                additional_fields=timings_ms,
             )
 
             self.logger.log_event("file_processing_completed", filename)
 
+            classification_label = f"{domain}/{sub_domain}"
             return {
                 "file": filename,
-                "status": "document_processed",
-                "file_hash": file_hash,
-                "destination": target_path,
-                "confidence": int(validation_confidence),
+                "status": "processed",
+                "doc_id": file_hash,
+                "s3_paths": {
+                    "json": self.s3.s3_uri(f"{cleaned_prefix}cleaned.json"),
+                    "md": self.s3.s3_uri(f"{cleaned_prefix}cleaned.md"),
+                    "pdf": self.s3.s3_uri(f"{cleaned_prefix}cleaned.pdf") if pdf_generated else None,
+                    "original": self.s3.s3_uri(original_key_cleaned),
+                    "original_archive": self.s3.s3_uri(original_key_archive),
+                },
+                "classification": classification_label,
                 "processing_status": processing_status,
+                "confidence": int(validation_confidence),
+                "file_hash": file_hash,
+                "timings_ms": timings_ms,
             }
 
         except TimeoutError as e:
@@ -501,11 +691,12 @@ class ProcessingService:
             self._handle_file_failure(file_key, "processing", str(e))
             return {"file": filename, "status": "error", "error": str(e)}
         finally:
-            if os.path.exists(local_path):
-                try:
-                    os.remove(local_path)
-                except Exception:
-                    pass
+            for p in (local_path, json_path, md_path, pdf_path):
+                if p and os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except Exception:
+                        pass
 
     # ---------------------------------------------------------
     # BOOK PROCESSING
@@ -530,21 +721,22 @@ class ProcessingService:
             filename = os.path.basename(file_key)
             try:
                 self.logger.log_event("file_processing_started", filename)
-                result = self._process_single_book(file_key, filename)
+                result = self._process_single_file(file_key, filename)
                 results.append(result)
 
                 status = result.get("status")
-                if status == "book_processed":
-                    self.stats["processed"] += 1
-                    TOTAL_PROCESSED.inc()
+                if status == "processed":
+                    if result.get("processing_status") == "AUTO_APPROVED":
+                        self.stats["processed"] += 1
+                        TOTAL_PROCESSED.inc()
+                    else:
+                        self.stats["review"] += 1
+                        REVIEWED.inc()
                     success_count += 1
                 elif status == "duplicate_skipped":
                     self.stats["duplicates"] += 1
                     DUPLICATES_SKIPPED.inc()
                     success_count += 1
-                else:
-                    # _process_single_book handles its own failures internally
-                    pass
                 
                 processed_count += 1
                 pbar.set_description(f"Books | Success: {success_count} Fail: {self.stats['failed']}")
@@ -561,125 +753,8 @@ class ProcessingService:
         return results
 
     def _process_single_book(self, file_key: str, filename: str):
-        """Sequential processing for a single book."""
-        start_ts = time.time()
-        local_path = os.path.join("temp", filename)
-
-        def check_timeout():
-            if time.time() - start_ts > settings.PROCESSING_TIMEOUT:
-                raise TimeoutError("Processing timeout exceeded")
-
-        try:
-            # Step 1: Segregation (Logic already happened in process_unprocessed_files)
-
-            # Step 2: Download & Download Verification
-            check_timeout()
-            if not self.s3.download_file(file_key, local_path):
-                self._handle_file_failure(file_key, "download", "S3 download failed")
-                return {"file": filename, "status": "failed_download"}
-
-            # Step 3: Text Extraction
-            check_timeout()
-            try:
-                text, _ = self.extractor.extract_text(local_path)
-            except Exception as e:
-                self._handle_file_failure(file_key, "extraction", str(e))
-                return {"file": filename, "status": "failed_extraction", "error": str(e)}
-
-            if not text or len(text.strip()) == 0:
-                self._handle_file_failure(file_key, "extraction", "Extraction failed: empty content")
-                return {"file": filename, "status": "failed_extraction"}
-
-            # Step 4: Text Cleaning
-            check_timeout()
-            clean_text = self.cleaner.clean(text)
-            final_clean_text = self._clean_book_text(clean_text)
-
-            # Step 5: Hash Generation & Duplicate Detection
-            check_timeout()
-            file_hash = self.hashing.generate_hash(final_clean_text)
-
-            if self.csv_service.book_hash_exists(file_hash):
-                self.s3.move_file(file_key, f"raw/books/duplicate/{filename}")
-                self.logger.log_event("duplicate_detected", filename)
-                return {"file": filename, "status": "duplicate_skipped", "file_hash": file_hash}
-
-            # Step 6: Chunking (Token-based 1200/150)
-            check_timeout()
-            self.logger.info(f"Chunking with size={settings.CHUNK_SIZE}, overlap={settings.CHUNK_OVERLAP}")
-            
-            try:
-                enc = tiktoken.get_encoding("cl100k_base")
-                tokens = enc.encode(final_clean_text)
-                
-                chunks = []
-                for i in range(0, len(tokens), settings.CHUNK_SIZE - settings.CHUNK_OVERLAP):
-                    chunk_tokens = tokens[i : i + settings.CHUNK_SIZE]
-                    chunks.append(enc.decode(chunk_tokens))
-                    if i + settings.CHUNK_SIZE >= len(tokens):
-                        break
-                
-                if not chunks:
-                    chunks = [final_clean_text]
-            except Exception as e:
-                self.logger.warning(f"Tiktoken failed, falling back to character chunking: {e}")
-                chunks = [final_clean_text[i:i + 30000] for i in range(0, len(final_clean_text), 30000)]
-
-            # Step 7: Classification (on FIRST chunk only)
-            check_timeout()
-            first_chunk = chunks[0]
-            # Normalize first chunk for classification
-            normalized_chunk = normalize_text(first_chunk)["normalized_for_classification"]
-            classification = self.classifier.classify_document(normalized_chunk, filename, force_type="book")
-            domain = classification.get("domain", "OTHER").lower()
-            sub_domain = classification.get("sub_domain", "OTHER").lower()
-
-            # Step 8: CSV Storage
-            check_timeout()
-            structured_output = []
-            for idx, chunk in enumerate(chunks, start=1):
-                structured_output.append(
-                    json_builder.build_book_chunk_record(
-                        text_chunk=chunk,
-                        filename=filename,
-                        file_hash=file_hash,
-                        chunk_number=idx,
-                        total_chunks=len(chunks),
-                    )
-                )
-
-            self.csv_service.append_books(structured_output)
-            
-            # Move to processed folder with domain/sub_domain if needed, or just keep original path
-            # The requirement says "Instead of clean_text: str Return clean_text, chunks, chunk_count"
-            # But the existing logic moves to processed/{filename}. I'll stick to that but ensure domain is logged.
-            self.s3.move_file(file_key, f"processed/{domain}/{sub_domain}/{filename}")
-
-            self.logger.log_event("file_processing_completed", filename)
-
-            return {
-                "file": filename,
-                "status": "book_processed",
-                "clean_text": final_clean_text,
-                "chunks": chunks,
-                "chunk_count": len(chunks),
-                "file_hash": file_hash,
-                "domain": domain,
-                "sub_domain": sub_domain,
-                "destination": f"processed/{domain}/{sub_domain}/{filename}",
-            }
-        except TimeoutError as e:
-            self._handle_file_failure(file_key, "processing_timeout", str(e), subfolder="timeout")
-            return {"file": filename, "status": "error_timeout", "error": str(e)}
-        except Exception as e:
-            self._handle_file_failure(file_key, "processing", str(e))
-            return {"file": filename, "status": "error", "error": str(e)}
-        finally:
-            if os.path.exists(local_path):
-                try:
-                    os.remove(local_path)
-                except Exception:
-                    pass
+        """Backward-compatible wrapper (books use the unified pipeline)."""
+        return self._process_single_file(file_key, filename)
 
     # ---------------------------------------------------------
     # BOOK TEXT CLEAN

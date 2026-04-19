@@ -19,6 +19,8 @@ class Settings:
 
     # Minimum text length for successful extraction
     MIN_TEXT_EXTRACTED: int = int(os.getenv("MIN_TEXT_EXTRACTED", 50))
+    # If extracted text is below this, allow OCR fallback for PDFs
+    OCR_TRIGGER_CHARS: int = int(os.getenv("OCR_TRIGGER_CHARS", 200))
 
     # Pipeline Enhancements
     MAX_FILE_SIZE: int = 500 * 1024 * 1024  # 500MB
@@ -26,6 +28,14 @@ class Settings:
     CHUNK_OVERLAP: int = 150
     MAX_RETRIES: int = 3
     PROCESSING_TIMEOUT: int = 120  # seconds
+    # Large PDFs/books with OCR can take longer than normal documents.
+    BOOK_PROCESSING_TIMEOUT: int = int(os.getenv("BOOK_PROCESSING_TIMEOUT", 600))  # seconds
+
+    # Parallelism
+    MAX_CONCURRENT_FILES: int = int(os.getenv("MAX_CONCURRENT_FILES", 4))
+
+    # "Book" detection (used to adjust pipeline, not a separate pipeline)
+    BOOK_FILE_SIZE_THRESHOLD: int = int(os.getenv("BOOK_FILE_SIZE_THRESHOLD", 20 * 1024 * 1024))  # 20MB
 
     # PII Settings
     PII_REDACTION_THRESHOLD: float = float(os.getenv("PII_REDACTION_THRESHOLD", 0.3))

@@ -28,7 +28,8 @@ class PIIService:
 
         # -------- FIELD-BASED PATTERNS (NEW) --------
         self.field_patterns = {
-            "name": r"(?i)(?:Name)\s*[:\-]\s*(.+)",
+            # Keep name extraction tight (avoid swallowing entire paragraphs)
+            "name": r"(?i)\bname\s*[:\-]\s*([A-Za-z][A-Za-z .'\-]{1,80})\b",
             "address": r"(?i)(?:Address)\s*[:\-]\s*(.+?)(?:\n[A-Z][a-zA-Z ]+:|\n\n|\Z)",
             "pan": r"(?i)(?:PAN)\s*[:\-]?\s*([A-Z]{5}[0-9]{4}[A-Z])",
             "aadhaar": r"(?i)(?:Aadhaar)\s*[:\-]?\s*(\d{4}\s?\d{4}\s?\d{4})",
@@ -47,6 +48,8 @@ class PIIService:
             "ACCOUNT_NO": r"\b\d{9,18}\b",
             "IFSC": r"[A-Z]{4}0[A-Z0-9]{6}",
             "CREDIT_CARD": r"\b\d{4}[- ]?\d{4}[- ]?\d{4}[- ]?\d{4}\b",
+            # Honorific + Name (common in Indian tax/legal PDFs)
+            "NAME_HONORIFIC": r"\b(?:Mr|Mrs|Ms|Miss|Dr|Shri|Smt)\.?\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,3}\b",
         }
 
         # Mapping of internal types to user-facing placeholders
@@ -140,7 +143,10 @@ class PIIService:
             for m in re.finditer(pattern, text):
                 val = m.group().strip()
                 mapped_label = label.lower().replace("account_no", "account_number")
-                if mapped_label in detected_entities:
+                # Route special regex labels
+                if label == "NAME_HONORIFIC":
+                    detected_entities["name"].add(val)
+                elif mapped_label in detected_entities:
                     detected_entities[mapped_label].add(val)
 
         # Layer 2: NER
@@ -165,6 +171,21 @@ class PIIService:
         # ----- 3. Global Redaction (consistency across document) -----
         result_text = text
         redacted_log = []
+
+        def _fuzzy_entity_pattern(s: str) -> str:
+            """Build a regex that matches the entity with flexible separators.
+
+            This makes replacements work even when PDFs contain extra spacing/punctuation
+            like 'R A M E S H', 'Ramesh  Kumar', 'Ramesh-Kumar', 'Ramesh.Kumar'.
+            """
+            # Split on whitespace first
+            parts = [p for p in re.split(r"\s+", s.strip()) if p]
+            if not parts:
+                return re.escape(s.strip())
+            escaped_parts = [re.escape(p) for p in parts]
+            # allow spaces and common punctuation between tokens
+            sep = r"(?:\s+|[.\-_/]+)"
+            return r"\b" + sep.join(escaped_parts) + r"\b"
         
         # Collect all items to redact with their placeholders
         redaction_items = []
@@ -185,9 +206,8 @@ class PIIService:
         replaced_count = 0
         
         for item in redaction_items:
-            # Use word boundaries to prevent partial matches (e.g., "Ram" in "Ramesh")
-            # re.escape is still needed for special characters in the entity value
-            pattern = rf"\b{re.escape(item['original'])}\b"
+            # Use fuzzy matching so names/addresses extracted from PDFs can be found again
+            pattern = _fuzzy_entity_pattern(item["original"])
             
             try:
                 new_text, count = re.subn(pattern, item["placeholder"], result_text, flags=re.IGNORECASE)

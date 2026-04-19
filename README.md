@@ -13,6 +13,8 @@ The **Tax Document Cleaning Service** is a high-performance, production-grade pi
 py -3.11 -m venv venv
 venv\Scripts\activate
 
+.\venv311\Scripts\python.exe main.py
+
 # Install core and supplemental dependencies
 pip install python-multipart
 pip install -r requirements.txt

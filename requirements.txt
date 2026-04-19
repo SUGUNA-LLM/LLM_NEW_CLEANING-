@@ -9,7 +9,8 @@ openai==1.12.0
 pdfplumber==0.10.3
 PyPDF2==3.0.1
 pytesseract==0.3.10
-spacy==3.7.2
+PyMuPDF==1.26.0
+spacy==3.8.14
 python-dotenv==1.0.1
 pandas==2.2.0
 python-docx==1.1.0
@@ -19,8 +20,11 @@ tqdm==4.66.1
 pydantic-settings==2.1.0
 filelock==3.12.4
 requests==2.31.0
-python-magic==0.4.27
+python-magic-bin==0.4.14
 tiktoken==0.5.2
+pdf2image==1.17.0
+poppler-utils==0.1.0
+prometheus-client==0.25.0
 
 # Testing & Development
 pytest==7.4.0
@@ -31,3 +35,9 @@ moto==4.2.0
 httpx==0.24.0
 psutil==5.9.5
 jsonschema==4.19.0
+markdown2==2.5.5
+weasyprint==62.3
+xhtml2pdf==0.2.16
+reportlab==4.4.10
+svglib==1.6.0
+typer==0.24.1
