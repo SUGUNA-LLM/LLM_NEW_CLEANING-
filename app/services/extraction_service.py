@@ -17,8 +17,7 @@ from typing import Dict, Tuple
 
 class ExtractionService:
     def __init__(self):
-        # Set Tesseract path
-        pytesseract.pytesseract.tesseract_cmd = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+        pytesseract.pytesseract.tesseract_cmd = settings.TESSERACT_CMD
         
         self.min_threshold = settings.MIN_TEXT_EXTRACTED
         self.ocr_trigger_chars = max(int(getattr(settings, "OCR_TRIGGER_CHARS", 200)), 1)
@@ -245,25 +244,7 @@ class ExtractionService:
         docx_filename = os.path.splitext(filename)[0] + ".docx"
         docx_path = os.path.join(temp_dir, docx_filename)
 
-        # Potential soffice paths
-        soffice_paths = [
-            r"C:\Program Files\LibreOffice\program\soffice.exe",
-            r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
-            "soffice"
-        ]
-        
-        soffice_bin = None
-        for path in soffice_paths:
-            try:
-                # Simple check if path exists or 'soffice' is in PATH
-                if os.path.exists(path) or path == "soffice":
-                    soffice_bin = path
-                    break
-            except: continue
-
-        if not soffice_bin:
-            print("[ERROR] LibreOffice (soffice) not found! Cannot convert .doc to .docx. Please install LibreOffice.")
-            return ""
+        soffice_bin = settings.LIBREOFFICE_CMD
 
         try:
             # --headless --convert-to docx --outdir temp path

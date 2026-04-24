@@ -24,7 +24,9 @@ from app.services.hashing_service import HashingService
 from app.services.validation_service import ValidationService
 from app.services.logging_service import LoggingService
 from app.services.lock_service import LockService
+from app.services import db_service
 from app.services import json_builder
+from app.services import webhook_service
 from app.services.markdown_service import json_to_markdown
 from app.services.pdf_service import markdown_to_pdf
 import tiktoken
@@ -58,7 +60,7 @@ class ProcessingService:
         self.s3 = S3Service()
         self.extractor = ExtractionService()
         self.legal_extractor = LegalExtractionService(
-            tesseract_cmd=r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+            tesseract_cmd=settings.TESSERACT_CMD
         )
         self.ocr_corrector = OCRCorrectionService()
         self.legal_structurer = LegalStructureService()
@@ -165,7 +167,9 @@ class ProcessingService:
 
                 if extension not in SUPPORTED_EXTENSIONS:
                     msg = f"Unsupported extension: {extension}"
-                    self._handle_file_failure(file_key, "triage_validation", msg)
+                    self._handle_file_failure(
+                        file_key, "triage_validation", msg, session_id=session_id
+                    )
                     results.append({"file": filename, "status": "failed_unsupported"})
                     processed_count += 1
                     pbar.set_description(f"Triage | Success: {success_count} Fail: {self.stats['failed']}")
@@ -175,14 +179,22 @@ class ProcessingService:
                 file_size = self.s3.get_file_size(file_key)
                 if file_size > settings.MAX_FILE_SIZE:
                     msg = f"File exceeds 500MB limit: {file_size} bytes"
-                    self._handle_file_failure(file_key, "triage_validation", msg, subfolder="size_limit")
+                    self._handle_file_failure(
+                        file_key,
+                        "triage_validation",
+                        msg,
+                        subfolder="size_limit",
+                        session_id=session_id,
+                    )
                     results.append({"file": filename, "status": "failed_size_limit"})
                     processed_count += 1
                     pbar.set_description(f"Triage | Success: {success_count} Fail: {self.stats['failed']}")
                     continue
 
                 if not self.s3.download_file(file_key, local_path):
-                    self._handle_file_failure(file_key, "triage_download", "S3 download failed")
+                    self._handle_file_failure(
+                        file_key, "triage_download", "S3 download failed", session_id=session_id
+                    )
                     results.append({"file": filename, "status": "download_failed"})
                     processed_count += 1
                     continue
@@ -204,7 +216,9 @@ class ProcessingService:
                 pbar.set_description(f"Triage | Success: {success_count} Fail: {self.stats['failed']}")
             
             except Exception as e:
-                self._handle_file_failure(file_key, "triage_structural", str(e))
+                self._handle_file_failure(
+                    file_key, "triage_structural", str(e), session_id=session_id
+                )
                 results.append({"file": filename, "status": "error", "error": str(e)})
                 processed_count += 1
                 pbar.set_description(f"Triage | Success: {success_count} Fail: {self.stats['failed']}")
@@ -291,7 +305,7 @@ class ProcessingService:
             all_keys = docs_to_process + books_to_process
             if all_keys:
                 self.current_stage = "Processing files (parallel)"
-                self._process_keys_parallel(all_keys)
+                self._process_keys_parallel(all_keys, session_id)
 
             # Final Verification
             total_finished = self.stats["processed"] + self.stats["failed"] + self.stats["duplicates"] + self.stats["review"]
@@ -313,15 +327,25 @@ class ProcessingService:
             self.error = msg
         finally:
             self._finalize_state(error=self.error)
+            webhook_service.emit(
+                "pipeline.completed",
+                {
+                    "session_id": session_id,
+                    "stats": self.stats.copy(),
+                    "error": self.error,
+                },
+            )
 
-    def _process_keys_parallel(self, file_keys: list[str]) -> list:
+    def _process_keys_parallel(self, file_keys: list[str], session_id: str | None = None) -> list:
         """Process many S3 keys in parallel (threaded) with asyncio gather."""
         async def runner():
             sem = asyncio.Semaphore(int(getattr(settings, "MAX_CONCURRENT_FILES", 4)))
             async def one(key: str):
                 async with sem:
                     filename = os.path.basename(key)
-                    return await asyncio.to_thread(self._process_single_file, key, filename)
+                    return await asyncio.to_thread(
+                        self._process_single_file, key, filename, session_id
+                    )
             tasks = [one(k) for k in file_keys]
             return await asyncio.gather(*tasks)
 
@@ -329,7 +353,10 @@ class ProcessingService:
             results = asyncio.run(runner())
         except RuntimeError:
             # if already in an event loop (rare in background threads), fallback sequential
-            results = [self._process_single_file(k, os.path.basename(k)) for k in file_keys]
+            results = [
+                self._process_single_file(k, os.path.basename(k), session_id)
+                for k in file_keys
+            ]
 
         # Update global stats from per-file results (avoid races inside threads)
         for r in results:
@@ -372,7 +399,7 @@ class ProcessingService:
             filename = os.path.basename(file_key)
             try:
                 self.logger.log_event("file_processing_started", filename)
-                result = self._process_single_file(file_key, filename)
+                result = self._process_single_file(file_key, filename, session_id)
                 results.append(result)
 
                 status = result.get("status")
@@ -395,7 +422,9 @@ class ProcessingService:
                 processed_count += 1
                 pbar.set_description(f"Documents | Success: {success_count} Fail: {self.stats['failed']}")
             except Exception as e:
-                self._handle_file_failure(file_key, "document_processing_loop", str(e))
+                self._handle_file_failure(
+                    file_key, "document_processing_loop", str(e), session_id=session_id
+                )
                 results.append({"file": filename, "status": "error", "error": str(e)})
                 processed_count += 1
                 pbar.set_description(f"Documents | Success: {success_count} Fail: {self.stats['failed']}")
@@ -406,11 +435,15 @@ class ProcessingService:
 
         return results
 
-    def _process_single_document(self, file_key: str, filename: str):
+    def _process_single_document(
+        self, file_key: str, filename: str, session_id: str | None = None
+    ):
         """Backward-compatible wrapper (documents use the unified pipeline)."""
-        return self._process_single_file(file_key, filename)
+        return self._process_single_file(file_key, filename, session_id)
 
-    def _process_single_file(self, file_key: str, filename: str):
+    def _process_single_file(
+        self, file_key: str, filename: str, session_id: str | None = None
+    ):
         """Unified pipeline: extract → clean → normalize → PII → classify → validate → JSON → MD → PDF → store outputs."""
         start_ts = time.time()
         start_ms = int(start_ts * 1000)
@@ -418,6 +451,8 @@ class ProcessingService:
         json_path = ""
         md_path = ""
         pdf_path = ""
+        pdf_generated = False
+        original_key_cleaned = None
         timings_ms = {}
 
         def check_timeout():
@@ -434,7 +469,9 @@ class ProcessingService:
 
             check_timeout()
             if not self.s3.download_file(file_key, local_path):
-                self._handle_file_failure(file_key, "download", "S3 download failed")
+                self._handle_file_failure(
+                    file_key, "download", "S3 download failed", session_id=session_id
+                )
                 return {"file": filename, "status": "failed_download"}
 
             check_timeout()
@@ -453,11 +490,18 @@ class ProcessingService:
                     extraction = {"text": raw_text, "page_count": None, "blocks": []}
                     timings_ms["extraction_ms"] = int((time.perf_counter() - t0) * 1000)
                 except Exception as e:
-                    self._handle_file_failure(file_key, "extraction", str(e))
+                    self._handle_file_failure(
+                        file_key, "extraction", str(e), session_id=session_id
+                    )
                     return {"file": filename, "status": "failed_extraction", "error": str(e)}
 
             if not raw_text or len(raw_text.strip()) == 0:
-                self._handle_file_failure(file_key, "extraction", "Extraction failed: empty content")
+                self._handle_file_failure(
+                    file_key,
+                    "extraction",
+                    "Extraction failed: empty content",
+                    session_id=session_id,
+                )
                 return {"file": filename, "status": "failed_extraction"}
 
             check_timeout()
@@ -507,13 +551,34 @@ class ProcessingService:
             classification_confidence = float(classification.get("confidence", 0))
             timings_ms["classification_ms"] = int((time.perf_counter() - t0) * 1000)
 
+            if classification.get("llm_failed"):
+                self.logger.warning(
+                    f"LLM unavailable for {filename} — using rule-based classification only."
+                )
+
             # Books may be classified as LEGAL/BOOK; do not fail validation for that.
             # For non-book documents, restrict to supported tax domains.
             if not is_book:
                 valid_domains = ["gst", "tds", "it", "roc"]
+                rd = str(classification.get("rule_domain", "OTHER")).lower()
+                llm_failed = bool(classification.get("llm_failed"))
                 if domain not in valid_domains:
-                    self._handle_file_failure(file_key, "validation", f"Invalid domain: {domain}")
-                    return {"file": filename, "status": "failed_invalid_domain"}
+                    if llm_failed and domain == "other" and rd == "other":
+                        self._handle_file_failure(
+                            file_key,
+                            "validation",
+                            f"Invalid domain: {domain}",
+                            session_id=session_id,
+                        )
+                        return {"file": filename, "status": "failed_invalid_domain"}
+                    if not llm_failed:
+                        self._handle_file_failure(
+                            file_key,
+                            "validation",
+                            f"Invalid domain: {domain}",
+                            session_id=session_id,
+                        )
+                        return {"file": filename, "status": "failed_invalid_domain"}
 
             t0 = time.perf_counter()
             validation_confidence = self.validation.adjust_confidence(
@@ -531,6 +596,28 @@ class ProcessingService:
                 dup_folder = "books" if is_book else "documents"
                 self.s3.move_file(file_key, f"raw/{dup_folder}/duplicate/{filename}")
                 self.logger.log_event("duplicate_detected", filename)
+                db_service.upsert_processed(
+                    {
+                        "doc_id": file_hash,
+                        "filename": filename,
+                        "domain": None,
+                        "sub_domain": None,
+                        "confidence": int(validation_confidence),
+                        "processing_status": "DUPLICATE",
+                        "is_duplicate": 1,
+                        "is_book": 1 if is_book else 0,
+                        "llm_failed": 0,
+                        "entities_removed": 0,
+                        "s3_json": None,
+                        "s3_md": None,
+                        "s3_pdf": None,
+                        "s3_original": None,
+                        "duration_ms": 0,
+                        "session_id": session_id,
+                        "processed_at": datetime.utcnow().isoformat() + "Z",
+                        "error": None,
+                    }
+                )
                 return {
                     "file": filename,
                     "status": "duplicate_skipped",
@@ -588,7 +675,10 @@ class ProcessingService:
                 file_lock.acquire(timeout=float(settings.PROCESSING_TIMEOUT))
             except FileLockTimeout:
                 self._handle_file_failure(
-                    file_key, "lock_timeout", "Could not acquire cleaned/ write lock"
+                    file_key,
+                    "lock_timeout",
+                    "Could not acquire cleaned/ write lock",
+                    session_id=session_id,
                 )
                 return {"file": filename, "status": "error", "error": "lock_timeout"}
 
@@ -597,6 +687,28 @@ class ProcessingService:
                     dup_folder = "books" if is_book else "documents"
                     self.s3.move_file(file_key, f"raw/{dup_folder}/duplicate/{filename}")
                     self.logger.log_event("duplicate_detected", filename)
+                    db_service.upsert_processed(
+                        {
+                            "doc_id": file_hash,
+                            "filename": filename,
+                            "domain": None,
+                            "sub_domain": None,
+                            "confidence": int(validation_confidence),
+                            "processing_status": "DUPLICATE",
+                            "is_duplicate": 1,
+                            "is_book": 1 if is_book else 0,
+                            "llm_failed": 0,
+                            "entities_removed": 0,
+                            "s3_json": None,
+                            "s3_md": None,
+                            "s3_pdf": None,
+                            "s3_original": None,
+                            "duration_ms": 0,
+                            "session_id": session_id,
+                            "processed_at": datetime.utcnow().isoformat() + "Z",
+                            "error": None,
+                        }
+                    )
                     return {
                         "file": filename,
                         "status": "duplicate_skipped",
@@ -623,12 +735,12 @@ class ProcessingService:
                         f"PDF generation failed for {filename}", error=str(e)
                     )
 
-                if not self.s3.upload_file(json_path, f"{cleaned_prefix}cleaned.json"):
+                if not self.s3.upload_file_verified(json_path, f"{cleaned_prefix}cleaned.json"):
                     raise RuntimeError("S3 upload failed: cleaned.json")
-                if not self.s3.upload_file(md_path, f"{cleaned_prefix}cleaned.md"):
+                if not self.s3.upload_file_verified(md_path, f"{cleaned_prefix}cleaned.md"):
                     raise RuntimeError("S3 upload failed: cleaned.md")
                 if pdf_generated:
-                    if not self.s3.upload_file(pdf_path, f"{cleaned_prefix}cleaned.pdf"):
+                    if not self.s3.upload_file_verified(pdf_path, f"{cleaned_prefix}cleaned.pdf"):
                         raise RuntimeError("S3 upload failed: cleaned.pdf")
                 # Original file: store in BOTH places so the bucket UI next to cleaned.* is complete:
                 # - cleaned/{doc_id}/original.<ext>  (same folder as json/md/pdf)
@@ -637,9 +749,9 @@ class ProcessingService:
                 orig_ext = orig_ext or ".bin"
                 original_key_cleaned = f"{cleaned_prefix}original{orig_ext}"
                 original_key_archive = f"{original_prefix}original{orig_ext}"
-                if not self.s3.upload_file(local_path, original_key_cleaned):
+                if not self.s3.upload_file_verified(local_path, original_key_cleaned):
                     raise RuntimeError("S3 upload failed: original file (cleaned prefix)")
-                if not self.s3.upload_file(local_path, original_key_archive):
+                if not self.s3.upload_file_verified(local_path, original_key_archive):
                     raise RuntimeError("S3 upload failed: original file (original prefix)")
 
                 if not self.s3.delete_file(file_key):
@@ -661,6 +773,33 @@ class ProcessingService:
                 processing_status=processing_status,
                 duration_ms=duration_ms,
                 additional_fields=timings_ms,
+            )
+
+            db_service.upsert_processed(
+                {
+                    "doc_id": file_hash,
+                    "filename": filename,
+                    "domain": domain,
+                    "sub_domain": sub_domain,
+                    "confidence": int(validation_confidence),
+                    "processing_status": processing_status,
+                    "is_duplicate": 0,
+                    "is_book": 1 if is_book else 0,
+                    "llm_failed": 1 if classification.get("llm_failed") else 0,
+                    "entities_removed": len(pii_result.get("redaction_log", [])),
+                    "s3_json": self.s3.s3_uri(f"{cleaned_prefix}cleaned.json"),
+                    "s3_md": self.s3.s3_uri(f"{cleaned_prefix}cleaned.md"),
+                    "s3_pdf": self.s3.s3_uri(f"{cleaned_prefix}cleaned.pdf")
+                    if pdf_generated
+                    else None,
+                    "s3_original": self.s3.s3_uri(original_key_cleaned)
+                    if original_key_cleaned
+                    else None,
+                    "duration_ms": duration_ms,
+                    "session_id": session_id,
+                    "processed_at": datetime.utcnow().isoformat() + "Z",
+                    "error": None,
+                }
             )
 
             self.logger.log_event("file_processing_completed", filename)
@@ -685,10 +824,16 @@ class ProcessingService:
             }
 
         except TimeoutError as e:
-            self._handle_file_failure(file_key, "processing_timeout", str(e), subfolder="timeout")
+            self._handle_file_failure(
+                file_key,
+                "processing_timeout",
+                str(e),
+                subfolder="timeout",
+                session_id=session_id,
+            )
             return {"file": filename, "status": "error_timeout", "error": str(e)}
         except Exception as e:
-            self._handle_file_failure(file_key, "processing", str(e))
+            self._handle_file_failure(file_key, "processing", str(e), session_id=session_id)
             return {"file": filename, "status": "error", "error": str(e)}
         finally:
             for p in (local_path, json_path, md_path, pdf_path):
@@ -721,7 +866,7 @@ class ProcessingService:
             filename = os.path.basename(file_key)
             try:
                 self.logger.log_event("file_processing_started", filename)
-                result = self._process_single_file(file_key, filename)
+                result = self._process_single_file(file_key, filename, session_id)
                 results.append(result)
 
                 status = result.get("status")
@@ -741,7 +886,9 @@ class ProcessingService:
                 processed_count += 1
                 pbar.set_description(f"Books | Success: {success_count} Fail: {self.stats['failed']}")
             except Exception as e:
-                self._handle_file_failure(file_key, "book_processing_loop", str(e))
+                self._handle_file_failure(
+                    file_key, "book_processing_loop", str(e), session_id=session_id
+                )
                 results.append({"file": filename, "status": "error", "error": str(e)})
                 processed_count += 1
                 pbar.set_description(f"Books | Success: {success_count} Fail: {self.stats['failed']}")
@@ -752,9 +899,11 @@ class ProcessingService:
 
         return results
 
-    def _process_single_book(self, file_key: str, filename: str):
+    def _process_single_book(
+        self, file_key: str, filename: str, session_id: str | None = None
+    ):
         """Backward-compatible wrapper (books use the unified pipeline)."""
-        return self._process_single_file(file_key, filename)
+        return self._process_single_file(file_key, filename, session_id)
 
     # ---------------------------------------------------------
     # BOOK TEXT CLEAN
@@ -779,7 +928,14 @@ class ProcessingService:
     # ERROR HANDLING
     # ---------------------------------------------------------
 
-    def _handle_file_failure(self, file_key: str, stage: str, reason: str, subfolder: str = ""):
+    def _handle_file_failure(
+        self,
+        file_key: str,
+        stage: str,
+        reason: str,
+        subfolder: str = "",
+        session_id: str | None = None,
+    ):
         """Unified failure handling for files. Ensures metrics, logging, and S3 move."""
         filename = os.path.basename(file_key)
         
@@ -798,7 +954,14 @@ class ProcessingService:
         # Detailed error log
         self.logger.warning(f"File moved to failed folder")
         self.logger.log_error(f"Processing failed for {filename}", stage=stage, error=reason)
-        
+
+        db_service.insert_failed(
+            filename=filename,
+            stage=stage,
+            error=reason,
+            session_id=session_id,
+        )
+
         # 3. Move File to failed/ (Guaranteed)
         try:
             dest_key = f"raw/failed/{subfolder}/{filename}" if subfolder else f"raw/failed/{filename}"

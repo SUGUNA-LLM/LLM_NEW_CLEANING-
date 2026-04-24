@@ -7,6 +7,8 @@ from app.config import settings
 
 class ClassificationService:
 
+    LLM_UNAVAILABLE = "__LLM_DOWN__"
+
     CANONICAL_SUBDOMAINS = [
         "NOTICE","REPLY","FORM","ACKNOWLEDGEMENT","ORDER","APPEAL",
         "CERTIFICATE","INTIMATION","DEMAND","REFUND","REGISTRATION",
@@ -122,13 +124,26 @@ class ClassificationService:
                 "domain": "LEGAL",
                 "sub_domain": "BOOK",
                 "confidence": 100,
-                "forced": True
+                "forced": True,
+                "rule_domain": "LEGAL",
             }
 
         rule_domain = self._rule_based_domain(text, filename)
         rule_sub = self._rule_based_sub_domain(text, filename)
 
         llm_result = self._llm_classification(text, filename)
+
+        if llm_result.get("llm_failed"):
+            final_domain = rule_domain if rule_domain != "OTHER" else "OTHER"
+            final_sub = rule_sub if rule_sub != "OTHER" else self._filename_sub_domain(filename)
+            final_confidence = 60 if final_domain != "OTHER" else 0
+            return {
+                "domain": final_domain,
+                "sub_domain": final_sub,
+                "confidence": final_confidence,
+                "llm_failed": True,
+                "rule_domain": rule_domain,
+            }
 
         llm_domain = llm_result["domain"]
         llm_sub = llm_result["sub_domain"]
@@ -159,7 +174,8 @@ class ClassificationService:
         return {
             "domain": final_domain,
             "sub_domain": final_sub,
-            "confidence": final_confidence
+            "confidence": final_confidence,
+            "rule_domain": rule_domain,
         }
 
     # ==========================================================
@@ -283,9 +299,7 @@ Text:
 
         url="https://openrouter.ai/api/v1/chat/completions"
 
-        fallback={"domain":"OTHER","sub_domain":"OTHER","confidence":0}
-
-        for attempt in range(1,4):
+        for attempt in range(1, 4):
 
             try:
 
@@ -317,12 +331,17 @@ Text:
                 domain=self._normalize_domain(result.get("domain","OTHER"))
                 sub=self._normalize_sub_domain(result.get("sub_domain","OTHER"))
 
-                return {"domain":domain,"sub_domain":sub,"confidence":conf}
+                return {"domain": domain, "sub_domain": sub, "confidence": conf}
 
             except Exception as e:
 
-                if attempt==3:
-                    print("LLM failed:",e)
-                    return fallback
+                if attempt == 3:
+                    print("LLM failed:", e)
+                    return {
+                        "domain": self.LLM_UNAVAILABLE,
+                        "sub_domain": "OTHER",
+                        "confidence": 0,
+                        "llm_failed": True,
+                    }
 
-                time.sleep(2**(attempt-1))
+                time.sleep(2 ** (attempt - 1))

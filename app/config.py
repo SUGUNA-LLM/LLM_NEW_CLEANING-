@@ -40,4 +40,22 @@ class Settings:
     # PII Settings
     PII_REDACTION_THRESHOLD: float = float(os.getenv("PII_REDACTION_THRESHOLD", 0.3))
 
+    # External tools (no hardcoded Windows paths)
+    TESSERACT_CMD: str = os.getenv("TESSERACT_CMD", "tesseract")
+    LIBREOFFICE_CMD: str = os.getenv("LIBREOFFICE_CMD", "soffice")
+
+    # Webhooks
+    WEBHOOK_URL: str = os.getenv("WEBHOOK_URL", "")
+    WEBHOOK_SECRET: str = os.getenv("WEBHOOK_SECRET", "")
+
+    # Database: PostgreSQL (preferred) or SQLite fallback via DB_PATH
+    DATABASE_URL: str | None = os.getenv("DATABASE_URL") or None
+    DB_PATH: str = os.getenv("DB_PATH", "data/pipeline.db")
+
+    # Celery / Redis
+    REDIS_URL: str = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+
+    # Expose /test-s3 and similar only when explicitly enabled (not for production)
+    ENABLE_DEBUG_ROUTES: bool = os.getenv("ENABLE_DEBUG_ROUTES", "0") == "1"
+
 settings = Settings()

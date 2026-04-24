@@ -9,21 +9,48 @@ Endpoints:
   GET /status/bucket - S3 bucket folder counts
 """
 
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
+from slowapi import _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
 
 from app.routers import health as health_router
 from app.routers import processing as processing_router
 from app.routers import status as status_router
 from app.routers import metrics as metrics_router
 from app.config import settings
+from app.limiter_config import limiter
+from app.services.db_service import init_db
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    init_db()
+    print("[STARTUP] Database initialized.")
+
+    from app.dependencies import get_processing_service
+
+    svc = get_processing_service()
+    model = getattr(svc.pii_service, "_nlp_model", "unknown")
+    print(f"[STARTUP] spaCy NLP model loaded: {model}")
+    if model == "none":
+        print("[STARTUP] WARNING: PII detection running in regex-only mode.")
+
+    yield
+
 
 app = FastAPI(
     title="tax-ai-pipeline",
     description="Production-grade tax document processing with LLM classification and PII redaction",
     version="1.0.0",
+    lifespan=lifespan,
 )
+
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 # serve static assets for the UI
 app.mount("/static", StaticFiles(directory="app/static"), name="static")
@@ -51,17 +78,20 @@ from fastapi import Request
 
 templates = Jinja2Templates(directory="app/templates")
 
+
 @app.get("/", response_class=HTMLResponse, include_in_schema=False)
 def root(request: Request):
     # Pass the API prefix into templates so client-side code can build URLs dynamically.
     return templates.TemplateResponse("index.html", {"request": request, "api_prefix": settings.API_PREFIX})
 
 
-# Legacy endpoint (optional, for backwards compatibility)
-@app.get("/test-s3", tags=["debug"])
-def test_s3():
-    """Quick test of S3 connectivity."""
-    from app.services.s3_service import S3Service
-    s3 = S3Service()
-    files = s3.list_files("raw/")
-    return {"files": files, "count": len(files)}
+if settings.ENABLE_DEBUG_ROUTES:
+
+    @app.get("/test-s3", tags=["debug"])
+    def test_s3():
+        """Quick test of S3 connectivity (set ENABLE_DEBUG_ROUTES=1)."""
+        from app.services.s3_service import S3Service
+
+        s3 = S3Service()
+        files = s3.list_files("raw/")
+        return {"files": files, "count": len(files)}

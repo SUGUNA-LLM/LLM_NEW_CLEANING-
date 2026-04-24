@@ -17,14 +17,31 @@ class PIIService:
 
     def __init__(self):
         try:
-            # Use transformer model for higher accuracy as requested
             self.nlp = spacy.load("en_core_web_trf")
-        except Exception:
-            # fallback to sm model if trf is not available; else None
+            self._nlp_model = "en_core_web_trf"
+        except OSError:
             try:
                 self.nlp = spacy.load("en_core_web_sm")
-            except Exception:
+                self._nlp_model = "en_core_web_sm"
+                import warnings
+
+                warnings.warn(
+                    "[PII] en_core_web_trf not found. Falling back to en_core_web_sm. "
+                    "PII detection accuracy will be reduced. Run: python -m spacy download en_core_web_trf",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+            except OSError:
                 self.nlp = None
+                self._nlp_model = "none"
+                import warnings
+
+                warnings.warn(
+                    "[PII] No spaCy model found. NER-based PII detection is DISABLED. "
+                    "Only regex patterns will run. Install spaCy and download a model.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
 
         # -------- FIELD-BASED PATTERNS (NEW) --------
         self.field_patterns = {

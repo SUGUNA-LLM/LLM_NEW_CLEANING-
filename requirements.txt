@@ -41,3 +41,7 @@ xhtml2pdf==0.2.16
 reportlab==4.4.10
 svglib==1.6.0
 typer==0.24.1
+slowapi==0.1.9
+celery==5.4.0
+redis==5.2.1
+psycopg2-binary==2.9.10

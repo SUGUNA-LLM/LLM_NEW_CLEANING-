@@ -15,26 +15,29 @@ import re
 
 
 def normalize_text(raw_text: str) -> dict:
-    """Normalize the incoming text.
-
-    Parameters
-    ----------
-    raw_text : str
-        The text produced by the extractor service.
-
-    Returns
-    -------
-    dict
-        Keys:
-        - ``clean_text``: whitespace-collapsed version ready for storage/redaction
-        - ``normalized_for_classification``: lowercased (and optionally
-          shortened) version expected by the classification model.
     """
+    Normalize text while preserving meaningful line structure.
 
-    # collapse whitespace (including newlines) to single spaces
-    clean = " ".join(raw_text.split())
-    # grammatical normalization could go here; for now just lowercase
-    classification_ready = clean.lower()
+    - Collapses runs of blank lines (3+ newlines → 2)
+    - Collapses runs of spaces/tabs on a single line to one space
+    - Does NOT join lines together (preserves paragraph/table structure)
+    - Returns both structure-preserving clean_text and a single-line
+      version for the classifier.
+    """
+    # Normalize line endings
+    text = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+
+    # Collapse runs of spaces/tabs within each line
+    lines = []
+    for line in text.split("\n"):
+        lines.append(re.sub(r"[ \t]+", " ", line).strip())
+
+    # Rejoin, then collapse 3+ consecutive blank lines to 2
+    clean = "\n".join(lines)
+    clean = re.sub(r"\n{3,}", "\n\n", clean).strip()
+
+    # Single-line version for classifier only
+    classification_ready = " ".join(clean.split()).lower()
 
     return {
         "clean_text": clean,
