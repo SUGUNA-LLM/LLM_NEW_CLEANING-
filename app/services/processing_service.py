@@ -435,6 +435,30 @@ class ProcessingService:
 
         return results
 
+    # ---------------------------------------------------------
+    # ROUTING (STRICT files/ prefix)
+    # ---------------------------------------------------------
+
+    @staticmethod
+    def _normalize_doc_subdomain(sub_domain: str) -> str:
+        sd = (sub_domain or "").strip().lower()
+        if sd in ("notice", "reply", "order"):
+            return sd
+        return "others"
+
+    @staticmethod
+    def _book_category(filename: str, text: str) -> str:
+        combined = f"{filename} {text[:4000]}".lower()
+        if any(k in combined for k in ("gst", "income tax", "tds", "tax", "taxation", "itr", "gstr")):
+            return "taxation"
+        if any(k in combined for k in ("act", "rule", "rules", "section", "court", "legal", "law", "judgment", "judgement")):
+            return "law"
+        if any(k in combined for k in ("finance", "financial", "balance sheet", "p&l", "profit and loss", "bank")):
+            return "finance"
+        if any(k in combined for k in ("audit", "auditor", "statutory audit", "internal audit")):
+            return "audit"
+        return "uncategorized"
+
     def _process_single_document(
         self, file_key: str, filename: str, session_id: str | None = None
     ):
@@ -753,6 +777,60 @@ class ProcessingService:
                     raise RuntimeError("S3 upload failed: original file (cleaned prefix)")
                 if not self.s3.upload_file_verified(local_path, original_key_archive):
                     raise RuntimeError("S3 upload failed: original file (original prefix)")
+
+                # ---------------------------------------------------------
+                # EXTRA: store artifacts with original filename in hash folder
+                # Keep original.pdf / cleaned.pdf / cleaned.md / cleaned.json as-is.
+                # Add: cleaned/{doc_id}/{<original_stem>}.pdf|.md|.json (copies)
+                # ---------------------------------------------------------
+                try:
+                    original_filename = structured_json.get("original_filename") or filename
+                    stem, ext = os.path.splitext(os.path.basename(original_filename))
+                    if stem:
+                        src_json = f"{cleaned_prefix}cleaned.json"
+                        src_md = f"{cleaned_prefix}cleaned.md"
+                        dst_json = f"{cleaned_prefix}{stem}.json"
+                        dst_md = f"{cleaned_prefix}{stem}.md"
+                        self.s3.copy_file(src_json, dst_json)
+                        self.s3.copy_file(src_md, dst_md)
+                        if pdf_generated:
+                            src_pdf = f"{cleaned_prefix}cleaned.pdf"
+                            dst_pdf = f"{cleaned_prefix}{stem}.pdf"
+                            self.s3.copy_file(src_pdf, dst_pdf)
+                except Exception:
+                    # best-effort; do not fail processing
+                    pass
+
+                # ---------------------------------------------------------
+                # STRICT ROUTING: files/documents/* or files/books/*
+                # Always route the CLEANED PDF using ORIGINAL FILE NAME (no rename).
+                # We COPY (not move) so cleaned/{doc_id} stays intact as requested.
+                # ---------------------------------------------------------
+                try:
+                    original_filename = structured_json.get("original_filename") or filename
+                    original_filename = os.path.basename(original_filename)
+                    dom_upper = str(domain or "").strip().upper()
+
+                    routed_key = None
+                    final_classification = None
+
+                    if dom_upper in ("GST", "IT", "TDS", "ROC"):
+                        sd = self._normalize_doc_subdomain(sub_domain)
+                        final_classification = f"{dom_upper} - {sd}"
+                        routed_key = f"files/documents/{dom_upper}/{sd}/{original_filename}"
+                    elif str(domain or "").strip().lower() == "legal" and str(sub_domain or "").strip().lower() == "book":
+                        cat = self._book_category(original_filename, pii_cleaned)
+                        final_classification = f"Book - {cat}"
+                        routed_key = f"files/books/{cat}/{original_filename}"
+                    else:
+                        final_classification = "UNCLEAR"
+                        routed_key = f"files/documents/failed/{original_filename}"
+
+                    if pdf_generated:
+                        self.s3.copy_file(f"{cleaned_prefix}cleaned.pdf", routed_key)
+                except Exception:
+                    # best-effort; do not fail processing
+                    pass
 
                 if not self.s3.delete_file(file_key):
                     self.logger.warning(f"Could not remove raw object after ingest: {file_key}")

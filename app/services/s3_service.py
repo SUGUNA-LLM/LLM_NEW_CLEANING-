@@ -136,6 +136,21 @@ class S3Service:
                     return False
                 time.sleep(2 ** (attempt - 1))
 
+    def copy_file(self, source_key: str, destination_key: str) -> bool:
+        """Copy an object inside S3 (no delete)."""
+        for attempt in range(1, settings.MAX_RETRIES + 1):
+            try:
+                self.s3.copy_object(
+                    Bucket=self.bucket,
+                    CopySource={"Bucket": self.bucket, "Key": source_key},
+                    Key=destination_key,
+                )
+                return True
+            except ClientError:
+                if attempt == settings.MAX_RETRIES:
+                    return False
+                time.sleep(2 ** (attempt - 1))
+
     def object_exists(self, key: str) -> bool:
         """Return True if the object exists in the bucket."""
         for attempt in range(1, settings.MAX_RETRIES + 1):
